@@ -1,87 +1,112 @@
 package com.example.app.controller;
 
 import com.example.app.db.DatabaseManager;
-import com.example.app.model.MultiSheetModel;
 import com.example.app.service.chartDashboard.PivotDataService;
-import com.example.app.service.preset.PresetService;
-import com.example.app.service.preset.PresetTableViewBuilder;
+import com.example.app.service.chartDashboard.PivotDataService.PivotResult;
 import com.example.app.service.preset.PresetDataModels.LocalVsInternationalRow;
 import com.example.app.service.preset.PresetDataModels.ProgrammeInterestRow;
-import javafx.application.Platform;
-import javafx.beans.property.SimpleDoubleProperty;
-import javafx.beans.property.SimpleStringProperty;
+import com.example.app.service.preset.PresetService;
+import com.example.app.service.preset.PresetTableViewBuilder;
+import com.example.app.util.Ui;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
+import javafx.concurrent.Task;
 import javafx.fxml.FXML;
-import javafx.scene.Node;
-import javafx.scene.chart.*;
+import javafx.scene.chart.BarChart;
+import javafx.scene.chart.CategoryAxis;
+import javafx.scene.chart.NumberAxis;
+import javafx.scene.chart.PieChart;
+import javafx.scene.chart.XYChart;
 import javafx.scene.control.*;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
+/**
+ * Pivot and Charts tab. A custom pivot fills its own table, a preset fills a
+ * separate pane, and the bar and pie charts are updated only by their own
+ * Update buttons so their titles always describe their data.
+ */
 public class ChartController {
 
-    // ===== FXML FIELDS =====
-    // View Selector
-    @FXML private ComboBox<String> viewSelector;
-    @FXML private VBox pivotView;
-    @FXML private VBox barChartView;
-    @FXML private VBox pieChartView;
+    private static final Logger logger = LoggerFactory.getLogger(ChartController.class);
 
-    // Pivot Table
+    private static final String VIEW_PIVOT = "Pivot Table";
+    private static final String VIEW_PRESET = "Preset Table";
+    private static final String VIEW_BAR = "Bar Chart";
+    private static final String VIEW_PIE = "Pie Chart";
+    private static final String NO_GROUP = "None";
+    private static final String PLACEHOLDER = "Choose the fields and click Update";
+    private static final int MAX_GROUPS = 12;
+
+    private static final String PRESET_LIV_FY = "Local vs International (FY)";
+    private static final String PRESET_LIV_UGPG = "Local vs International (UGPG)";
+    private static final String PRESET_PI_FY_MY = "Programme Interests (FY, Malaysian)";
+    private static final String PRESET_PI_FY_NON_MY = "Programme Interests (FY, Non-Malaysian)";
+    private static final String PRESET_PI_UGPG_MY = "Programme Interests (UGPG, Malaysian)";
+    private static final String PRESET_PI_UGPG_NON_MY = "Programme Interests (UGPG, Non-Malaysian)";
+
+    // ===== FXML FIELDS =====
+    @FXML private VBox chartViewRoot;
+    @FXML private Label statusLabel;
+    @FXML private ComboBox<String> viewSelector;
+
+    @FXML private VBox pivotView;
     @FXML private ComboBox<String> pivotRowCombo;
     @FXML private ComboBox<String> pivotValueCombo;
     @FXML private ComboBox<String> pivotAggCombo;
-    @FXML private TableView<PivotDataService.PivotResult> pivotTable;
-    @FXML private TableColumn<PivotDataService.PivotResult, String> pivotGroupCol;
-    @FXML private TableColumn<PivotDataService.PivotResult, Number> pivotValueCol;
-    @FXML private VBox pivotFieldsContainer;
+    @FXML private TableView<PivotResult> pivotTable;
+    @FXML private TableColumn<PivotResult, String> pivotGroupCol;
+    @FXML private TableColumn<PivotResult, Number> pivotValueCol;
 
-    // Bar Chart
+    @FXML private VBox presetView;
+    @FXML private ComboBox<String> presetSelector;
+    @FXML private Button presetBtn;
+    @FXML private StackPane presetTableContainer;
+
+    @FXML private VBox barChartView;
     @FXML private ComboBox<String> barChartCategoryCombo;
     @FXML private ComboBox<String> barChartValueCombo;
     @FXML private ComboBox<String> barChartAggCombo;
     @FXML private ComboBox<String> barChartGroupCombo;
     @FXML private BarChart<String, Number> barChart;
 
-    // Pie Chart
+    @FXML private VBox pieChartView;
     @FXML private ComboBox<String> pieChartCategoryCombo;
     @FXML private ComboBox<String> pieChartValueCombo;
     @FXML private ComboBox<String> pieChartAggCombo;
     @FXML private PieChart pieChart;
 
-    // ===== PRESET FXML FIELDS =====
-    @FXML private ComboBox<String> presetSelector;
-
-    // ===== REFERENCES =====
+    // ===== STATE =====
     private DashboardController dashboardController;
     private DataController dataController;
-
-    // ===== DATA =====
     private final PivotDataService pivotService = new PivotDataService();
-    private List<PivotDataService.PivotResult> currentPivotResults = new ArrayList<>();
-
-    // ===== PRESET SERVICES =====
-    private PresetService presetService;
     private final PresetTableViewBuilder tableBuilder = new PresetTableViewBuilder();
+    private PresetService presetService;
+    private List<PivotResult> currentPivotResults = List.of();
+    private TableView<?> currentPresetTable;
+    private String currentPresetTitle = "";
 
-    // ===== SETTERS =====
+    private record PresetData(ObservableList<LocalVsInternationalRow> localInternational,
+                              ObservableList<ProgrammeInterestRow> interests,
+                              List<String> decisionCodes) {
+    }
+
+    // ===== WIRING =====
+
     public void setDataController(DataController dataController) {
         this.dataController = dataController;
-        // Initialize preset service when data controller is set
-        if (dataController != null) {
-            // Get dbManager from DataController via reflection
-            try {
-                var field = dataController.getClass().getDeclaredField("dbManager");
-                field.setAccessible(true);
-                var dbManager = (com.example.app.db.DatabaseManager) field.get(dataController);
-                if (dbManager != null) {
-                    this.presetService = new PresetService(dbManager);
-                }
-            } catch (Exception e) {
-                System.out.println("⚠️ Could not initialize PresetService: " + e.getMessage());
-            }
+        DatabaseManager db = dataController != null ? dataController.getDatabaseManager() : null;
+        if (db != null) {
+            presetService = new PresetService(db);
         }
     }
 
@@ -89,18 +114,17 @@ public class ChartController {
         this.dashboardController = dashboardController;
     }
 
+    public DatabaseManager getDatabaseManager() {
+        return dataController != null ? dataController.getDatabaseManager() : null;
+    }
+
     /** Refreshes the column pickers after the table shows a new or reloaded sheet. */
     public void onTableDataChanged() {
         if (dataController == null) return;
         updateComboboxes(new ArrayList<>(dataController.getCurrentHeaders()));
-        // The database may have been created after this controller was wired
         if (presetService == null && dataController.getDatabaseManager() != null) {
             presetService = new PresetService(dataController.getDatabaseManager());
         }
-    }
-
-    public DatabaseManager getDatabaseManager() {
-        return dataController != null ? dataController.getDatabaseManager() : null;
     }
 
     public void updateComboboxes(List<String> headers) {
@@ -109,7 +133,7 @@ public class ChartController {
         barChartCategoryCombo.getItems().setAll(headers);
         barChartValueCombo.getItems().setAll(headers);
         barChartGroupCombo.getItems().setAll(headers);
-        barChartGroupCombo.getItems().add(0, "None");
+        barChartGroupCombo.getItems().add(0, NO_GROUP);
         pieChartCategoryCombo.getItems().setAll(headers);
         pieChartValueCombo.getItems().setAll(headers);
 
@@ -118,38 +142,17 @@ public class ChartController {
             pivotValueCombo.getSelectionModel().select(Math.min(1, headers.size() - 1));
             barChartCategoryCombo.getSelectionModel().select(0);
             barChartValueCombo.getSelectionModel().select(Math.min(1, headers.size() - 1));
-            barChartGroupCombo.getSelectionModel().select("None");
+            barChartGroupCombo.getSelectionModel().select(NO_GROUP);
             pieChartCategoryCombo.getSelectionModel().select(0);
             pieChartValueCombo.getSelectionModel().select(Math.min(1, headers.size() - 1));
         }
     }
 
-    public void populatePivotFieldList(MultiSheetModel model) {
-        if (pivotFieldsContainer == null) {
-            System.out.println("⚠️ pivotFieldsContainer is null - skipping");
-            return;
-        }
-
-        pivotFieldsContainer.getChildren().clear();
-        if (model == null) return;
-
-        MultiSheetModel.SheetData activeSheet = model.getActiveSheet();
-        if (activeSheet == null) return;
-
-        for (String header : activeSheet.getHeaders()) {
-            CheckBox cb = new CheckBox(header);
-            cb.setStyle("-fx-font-size: 11px;");
-            pivotFieldsContainer.getChildren().add(cb);
-        }
-        System.out.println("✅ Added " + pivotFieldsContainer.getChildren().size() + " fields to pivotFieldsContainer");
-    }
-
-    // ===== GETTERS =====
-    public List<PivotDataService.PivotResult> getCurrentPivotResults() {
+    public List<PivotResult> getCurrentPivotResults() {
         return currentPivotResults;
     }
 
-    public TableView<PivotDataService.PivotResult> getPivotTable() {
+    public TableView<PivotResult> getPivotTable() {
         return pivotTable;
     }
 
@@ -161,255 +164,93 @@ public class ChartController {
         return pieChart;
     }
 
-    public ComboBox<String> getPivotRowCombo() {
-        return pivotRowCombo;
-    }
-
-    public ComboBox<String> getPivotValueCombo() {
-        return pivotValueCombo;
-    }
-
-    public ComboBox<String> getPivotAggCombo() {
-        return pivotAggCombo;
-    }
-
-    public ComboBox<String> getBarChartCategoryCombo() {
-        return barChartCategoryCombo;
-    }
-
-    public ComboBox<String> getBarChartValueCombo() {
-        return barChartValueCombo;
-    }
-
-    public ComboBox<String> getBarChartAggCombo() {
-        return barChartAggCombo;
-    }
-
-    public ComboBox<String> getPieChartCategoryCombo() {
-        return pieChartCategoryCombo;
-    }
-
-    public ComboBox<String> getPieChartValueCombo() {
-        return pieChartValueCombo;
-    }
-
-    public ComboBox<String> getPieChartAggCombo() {
-        return pieChartAggCombo;
-    }
-
     // ===== INITIALIZATION =====
+
     @FXML
     public void initialize() {
-        // Pivot aggregations
-        pivotAggCombo.setItems(FXCollections.observableArrayList("Count", "Sum", "Average"));
+        List<String> aggregations = List.of("Count", "Sum", "Average", "Min", "Max");
+        pivotAggCombo.getItems().setAll("Count", "Sum", "Average");
+        barChartAggCombo.getItems().setAll(aggregations);
+        pieChartAggCombo.getItems().setAll(aggregations);
         pivotAggCombo.getSelectionModel().select("Count");
-
-        // Bar chart aggregations
-        barChartAggCombo.setItems(FXCollections.observableArrayList("Count", "Sum", "Average", "Min", "Max"));
         barChartAggCombo.getSelectionModel().select("Count");
-
-        // Pie chart aggregations
-        pieChartAggCombo.setItems(FXCollections.observableArrayList("Count", "Sum", "Average", "Min", "Max"));
         pieChartAggCombo.getSelectionModel().select("Count");
 
-        // Pivot table columns
-        pivotGroupCol.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().getGroup()));
-        pivotValueCol.setCellValueFactory(d -> new SimpleDoubleProperty(d.getValue().getValue()));
-
-        // Alternating rows
-        setupAlternatingRows(pivotTable);
-
-        // ===== VIEW SELECTOR =====
-        viewSelector.setItems(FXCollections.observableArrayList("Pivot Table", "Bar Chart", "Pie Chart"));
-        viewSelector.getSelectionModel().select("Pivot Table");
-
-        viewSelector.valueProperty().addListener((obs, oldVal, newVal) -> {
-            switchView(newVal);
-        });
-
-        // Default to Pivot view
-        switchView("Pivot Table");
-
-        // ===== PRESET SYSTEM =====
-        setupPresetSystem();
-
-        // ===== INITIALIZE CHART AXES =====
-        initializeChartAxes();
-
-        // Debug
-        System.out.println("✅ ChartController initialized with Pivot Table view");
-    }
-
-    // ===== FIX: Initialize chart axes with proper settings =====
-    private void initializeChartAxes() {
-        // Configure Bar Chart Y Axis
-        NumberAxis barYAxis = (NumberAxis) barChart.getYAxis();
-        if (barYAxis != null) {
-            barYAxis.setAutoRanging(true);
-            barYAxis.setForceZeroInRange(false);
-            barYAxis.setLowerBound(0);
-            barYAxis.setTickLabelFormatter(new NumberAxis.DefaultFormatter(barYAxis) {
-                @Override
-                public String toString(Number object) {
-                    if (object == null) return "";
-                    if (object.doubleValue() == 0) return "0";
-                    if (object.doubleValue() >= 1000) {
-                        return String.format("%.0fK", object.doubleValue() / 1000);
-                    }
-                    return String.format("%.0f", object.doubleValue());
-                }
-            });
-        }
-
-        // Configure Pie Chart
-        pieChart.setLabelsVisible(true);
-        pieChart.setClockwise(true);
-
-        // Set initial empty state
-        barChart.setTitle("Select data and click Update");
-        pieChart.setTitle("Select data and click Update");
-    }
-
-    // ===== FIX: Reset chart axes for proper rendering =====
-    private void resetChartAxes() {
-        // Reset Bar Chart Y Axis
-        NumberAxis barYAxis = (NumberAxis) barChart.getYAxis();
-        if (barYAxis != null) {
-            barYAxis.setAutoRanging(true);
-            barYAxis.setForceZeroInRange(false);
-            barYAxis.setLowerBound(0);
-            // Don't set upper bound - let it auto-calculate
-        }
-
-        // Reset Bar Chart X Axis
-        CategoryAxis barXAxis = (CategoryAxis) barChart.getXAxis();
-        if (barXAxis != null) {
-            barXAxis.setCategories(FXCollections.observableArrayList());
-            barXAxis.setAutoRanging(true);
-        }
-
-        // Reset Pie Chart
-        pieChart.getData().clear();
-
-        // Force layout refresh
-        Platform.runLater(() -> {
-            barChart.layout();
-            barChart.requestLayout();
-            pieChart.layout();
-            pieChart.requestLayout();
-        });
-    }
-
-    // ================================================================
-    // ===== PRESET SYSTEM =====
-    // ================================================================
-
-    private void setupPresetSystem() {
-        // Setup preset selector
-        presetSelector.setItems(FXCollections.observableArrayList(
-                "Local vs International (FY)",
-                "Local vs International (UG)",
-                "Programme Interests (FY - Malaysian)",
-                "Programme Interests (FY - Non-Malaysian)",
-                "Programme Interests (UGPG - Malaysian)",
-                "Programme Interests (UGPG - Non-Malaysian)"
-        ));
-        presetSelector.getSelectionModel().selectFirst();
-    }
-
-    @FXML
-    private void handlePreset() {
-        if (presetService == null) {
-            showError("Preset Error", "Database not initialized. Please load data first.");
-            return;
-        }
-
-        String selected = presetSelector.getValue();
-        if (selected == null) return;
-
-        // Switch to Pivot Table view
-        switchView("Pivot Table");
-
-        try {
-            switch (selected) {
-                case "Local vs International (FY)":
-                    executeLocalVsInternationalFY();
-                    break;
-                case "Local vs International (UG)":
-                    executeLocalVsInternationalUG();
-                    break;
-                case "Programme Interests (FY - Malaysian)":
-                    executeProgrammeInterestsFY("Malaysian");
-                    break;
-                case "Programme Interests (FY - Non-Malaysian)":
-                    executeProgrammeInterestsFY("Non Malaysian");
-                    break;
-                case "Programme Interests (UGPG - Malaysian)":
-                    executeProgrammeInterestsUGPG("Malaysian");
-                    break;
-                case "Programme Interests (UGPG - Non-Malaysian)":
-                    executeProgrammeInterestsUGPG("Non Malaysian");
-                    break;
-                default:
-                    showError("Preset Error", "Unknown preset: " + selected);
+        pivotGroupCol.setCellValueFactory(d -> new javafx.beans.property.SimpleStringProperty(
+                label(d.getValue() == null ? null : d.getValue().getGroup())));
+        pivotValueCol.setCellValueFactory(d -> new javafx.beans.property.SimpleObjectProperty<>(
+                d.getValue() == null ? null : d.getValue().getValue()));
+        pivotValueCol.setCellFactory(col -> new TableCell<>() {
+            @Override
+            protected void updateItem(Number item, boolean empty) {
+                super.updateItem(item, empty);
+                setText(empty ? null : formatNumber(item));
             }
-        } catch (Exception e) {
-            showError("Preset Error", "Failed to execute preset: " + e.getMessage());
-            e.printStackTrace();
+        });
+
+        viewSelector.getItems().setAll(VIEW_PIVOT, VIEW_PRESET, VIEW_BAR, VIEW_PIE);
+        viewSelector.getSelectionModel().selectedItemProperty().addListener((obs, oldVal, newVal) -> switchView(newVal));
+
+        presetSelector.getItems().setAll(
+                PRESET_LIV_FY, PRESET_LIV_UGPG,
+                PRESET_PI_FY_MY, PRESET_PI_FY_NON_MY,
+                PRESET_PI_UGPG_MY, PRESET_PI_UGPG_NON_MY);
+        presetSelector.getSelectionModel().selectFirst();
+
+        barChart.setAnimated(false);
+        pieChart.setAnimated(false);
+        pieChart.setLabelLineLength(12);
+        barChart.setTitle(PLACEHOLDER);
+        pieChart.setTitle(PLACEHOLDER);
+        formatAxis((NumberAxis) barChart.getYAxis());
+
+        switchView(VIEW_PIVOT);
+        setStatus("", "status");
+    }
+
+    /** Tick labels keep their decimals when the range is small. */
+    private static void formatAxis(NumberAxis axis) {
+        axis.setTickLabelFormatter(new NumberAxis.DefaultFormatter(axis) {
+            @Override
+            public String toString(Number object) {
+                if (object == null) return "";
+                double value = object.doubleValue();
+                if (Math.abs(value) >= 1000) {
+                    return String.format(Locale.US, "%.0fK", value / 1000.0);
+                }
+                if (Math.abs(value - Math.rint(value)) < 1e-9) {
+                    return String.format(Locale.US, "%.0f", value);
+                }
+                return String.format(Locale.US, "%.1f", value);
+            }
+        });
+    }
+
+    private static String formatNumber(Number number) {
+        if (number == null) return "";
+        double value = number.doubleValue();
+        if (Math.abs(value - Math.rint(value)) < 1e-9) {
+            return String.format(Locale.US, "%.0f", value);
         }
+        return String.format(Locale.US, "%.2f", value);
     }
 
-    private void executeLocalVsInternationalFY() {
-        var data = presetService.getLocalVsInternationalFY();
-        TableView<LocalVsInternationalRow> table = tableBuilder.buildLIVTableView(data, "Local vs International (FY)");
-        replacePivotTable(table);
+    /** Blank group names would otherwise print as null. */
+    private static String label(String value) {
+        return value == null || value.isBlank() ? "(blank)" : value;
     }
 
-    private void executeLocalVsInternationalUG() {
-        var data = presetService.getLocalVsInternationalUGPG();
-        TableView<LocalVsInternationalRow> table = tableBuilder.buildLIVTableView(data, "Local vs International (UGPG)");
-        replacePivotTable(table);
+    private static double valueOf(PivotResult result) {
+        return result.getValue() != null ? result.getValue() : 0;
     }
 
-    private void executeProgrammeInterestsFY(String nationality) {
-        var data = presetService.getProgrammeInterestsFY(nationality);
-        var decisions = presetService.getDecisionCodes();
-        TableView<ProgrammeInterestRow> table = tableBuilder.buildPITableView(data, decisions, "Programme Interests (FY - " + nationality + ")");
-        replacePivotTable(table);
+    private void setStatus(String text, String styleClass) {
+        statusLabel.setText(text);
+        statusLabel.getStyleClass().setAll("status", styleClass);
     }
 
-    private void executeProgrammeInterestsUGPG(String nationality) {
-        var data = presetService.getProgrammeInterestsUGPG(nationality);
-        var decisions = presetService.getDecisionCodes();
-        TableView<ProgrammeInterestRow> table = tableBuilder.buildPITableView(data, decisions, "Programme Interests (UGPG - " + nationality + ")");
-        replacePivotTable(table);
-    }
-
-    @SuppressWarnings("unchecked")
-    private void replacePivotTable(TableView<?> newTable) {
-        // Remove old table from pivotView
-        pivotView.getChildren().removeIf(node -> node instanceof TableView);
-
-        // Make the new table grow and fill
-        VBox.setVgrow(newTable, javafx.scene.layout.Priority.ALWAYS);
-        newTable.setPrefHeight(400);
-
-        // Add it to the pivot view (after the HBox of controls)
-        if (!pivotView.getChildren().isEmpty()) {
-            int insertIndex = 1; // After the first child (HBox)
-            pivotView.getChildren().add(insertIndex, newTable);
-        } else {
-            pivotView.getChildren().add(newTable);
-        }
-
-        // Try to update the pivotTable reference for compatibility
-        try {
-            var field = this.getClass().getDeclaredField("pivotTable");
-            field.setAccessible(true);
-            field.set(this, newTable);
-        } catch (Exception e) {
-            // If we can't set it, it's okay - the UI is updated
-        }
+    private void showError(String title, String content) {
+        Ui.showError(Ui.ownerOf(chartViewRoot), title, content);
     }
 
     // ================================================================
@@ -417,162 +258,151 @@ public class ChartController {
     // ================================================================
 
     private void switchView(String view) {
-        // Hide all views
-        pivotView.setVisible(false);
-        pivotView.setManaged(false);
-        barChartView.setVisible(false);
-        barChartView.setManaged(false);
-        pieChartView.setVisible(false);
-        pieChartView.setManaged(false);
+        boolean pivot = VIEW_PIVOT.equals(view);
+        boolean preset = VIEW_PRESET.equals(view);
+        boolean bar = VIEW_BAR.equals(view);
+        boolean pie = VIEW_PIE.equals(view);
+        show(pivotView, pivot);
+        show(presetView, preset);
+        show(barChartView, bar);
+        show(pieChartView, pie);
+    }
 
-        // Show selected view
-        if (view == null) return;
-
-        switch (view) {
-            case "Pivot Table":
-                pivotView.setVisible(true);
-                pivotView.setManaged(true);
-                System.out.println("🔍 Switched to Pivot Table view");
-                break;
-            case "Bar Chart":
-                barChartView.setVisible(true);
-                barChartView.setManaged(true);
-                System.out.println("🔍 Switched to Bar Chart view");
-                break;
-            case "Pie Chart":
-                pieChartView.setVisible(true);
-                pieChartView.setManaged(true);
-                System.out.println("🔍 Switched to Pie Chart view");
-                break;
-            default:
-                pivotView.setVisible(true);
-                pivotView.setManaged(true);
-                break;
-        }
+    private static void show(VBox pane, boolean visible) {
+        pane.setVisible(visible);
+        pane.setManaged(visible);
     }
 
     // ================================================================
-    // ===== ADD TO DASHBOARD METHODS =====
+    // ===== PRESETS (separate pane, read from SQLite off the FX thread) =====
     // ================================================================
 
     @FXML
-    public void handleAddPivotToDashboard() {
-        if (dashboardController == null) {
-            showError("Add to Dashboard", "DashboardController is null. Please try again.");
+    private void handlePreset() {
+        if (presetService == null && dataController != null && dataController.getDatabaseManager() != null) {
+            presetService = new PresetService(dataController.getDatabaseManager());
+        }
+        if (presetService == null) {
+            showError("Preset Table", "Open a workbook first. Presets read the SQLite copy of the imported data.");
             return;
         }
+        String selected = presetSelector.getValue();
+        if (selected == null || presetBtn.isDisabled()) return;
 
-        if (pivotTable.getItems().isEmpty()) {
-            showError("Add to Dashboard", "Pivot table is empty. Please update the pivot table first.");
-            return;
-        }
+        presetBtn.setDisable(true);
+        setStatus("Running " + selected, "status-info");
 
-        dashboardController.addPivotToDashboard(
-                pivotTable,
-                pivotRowCombo.getValue(),
-                pivotValueCombo.getValue(),
-                pivotAggCombo.getValue()
-        );
-        System.out.println("✅ Added pivot table to dashboard");
+        PresetService presets = presetService;
+        Task<PresetData> task = new Task<>() {
+            @Override
+            protected PresetData call() {
+                return switch (selected) {
+                    case PRESET_LIV_FY -> new PresetData(presets.getLocalVsInternationalFY(), null, null);
+                    case PRESET_LIV_UGPG -> new PresetData(presets.getLocalVsInternationalUGPG(), null, null);
+                    case PRESET_PI_FY_MY -> new PresetData(null, presets.getProgrammeInterestsFY("Malaysian"),
+                            presets.getDecisionCodes());
+                    case PRESET_PI_FY_NON_MY -> new PresetData(null, presets.getProgrammeInterestsFY("Non Malaysian"),
+                            presets.getDecisionCodes());
+                    case PRESET_PI_UGPG_MY -> new PresetData(null, presets.getProgrammeInterestsUGPG("Malaysian"),
+                            presets.getDecisionCodes());
+                    case PRESET_PI_UGPG_NON_MY -> new PresetData(null,
+                            presets.getProgrammeInterestsUGPG("Non Malaysian"), presets.getDecisionCodes());
+                    default -> throw new IllegalArgumentException("Unknown preset " + selected);
+                };
+            }
+        };
+        task.setOnSucceeded(e -> {
+            presetBtn.setDisable(false);
+            PresetData data = task.getValue();
+            TableView<?> table = data.localInternational() != null
+                    ? tableBuilder.buildLIVTableView(data.localInternational(), selected)
+                    : tableBuilder.buildPITableView(data.interests(), data.decisionCodes(), selected);
+            showPresetTable(table, selected);
+            setStatus(selected + " loaded with " + table.getItems().size() + " rows.", "status-ok");
+        });
+        task.setOnFailed(e -> {
+            presetBtn.setDisable(false);
+            logger.error("Preset {} failed", selected, task.getException());
+            showError("Preset Table", "The preset could not run. " + message(task.getException()));
+            setStatus("Preset failed.", "status-error");
+        });
+        Thread thread = new Thread(task, "preset-query");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /** Preset tables live in their own pane so the custom pivot table is never replaced. */
+    private void showPresetTable(TableView<?> table, String title) {
+        currentPresetTable = table;
+        currentPresetTitle = title;
+        VBox.setVgrow(table, Priority.ALWAYS);
+        presetTableContainer.getChildren().setAll(table);
+        viewSelector.getSelectionModel().select(VIEW_PRESET);
     }
 
     @FXML
-    public void handleAddBarChartToDashboard() {
-        if (dashboardController == null) {
-            showError("Add to Dashboard", "DashboardController is null. Please try again.");
+    private void handleAddPresetToDashboard() {
+        if (dashboardController == null || currentPresetTable == null || currentPresetTable.getItems().isEmpty()) {
+            showError("Add to Dashboard", "Show a preset first.");
             return;
         }
-
-        if (barChart.getData().isEmpty()) {
-            showError("Add to Dashboard", "Bar chart is empty. Please update the chart first.");
-            return;
-        }
-
-        dashboardController.addBarChartToDashboard(
-                barChart,
-                barChartCategoryCombo.getValue(),
-                barChartValueCombo.getValue(),
-                barChartAggCombo.getValue()
-        );
-        System.out.println("✅ Added bar chart to dashboard");
-    }
-
-    @FXML
-    public void handleAddPieChartToDashboard() {
-        if (dashboardController == null) {
-            showError("Add to Dashboard", "DashboardController is null. Please try again.");
-            return;
-        }
-
-        if (pieChart.getData().isEmpty()) {
-            showError("Add to Dashboard", "Pie chart is empty. Please update the chart first.");
-            return;
-        }
-
-        dashboardController.addPieChartToDashboard(
-                pieChart,
-                pieChartCategoryCombo.getValue(),
-                pieChartValueCombo.getValue(),
-                pieChartAggCombo.getValue()
-        );
-        System.out.println("✅ Added pie chart to dashboard");
+        dashboardController.addTableToDashboard(currentPresetTable, currentPresetTitle);
     }
 
     // ================================================================
     // ===== PIVOT TABLE =====
     // ================================================================
 
+    private List<Map<String, String>> requireRows() {
+        var filtered = dataController == null ? null : dataController.getFilteredData();
+        if (filtered == null || filtered.isEmpty()) {
+            showError("No Data", "Open a workbook first. Use Open File in the toolbar.");
+            return null;
+        }
+        return new ArrayList<>(filtered);
+    }
+
     @FXML
-    public void handleUpdateDashboard() {
-        System.out.println("🔍 Pivot Update called");
-
-        if (dataController == null) {
-            showError("Pivot Update", "DataController is null. Please load data first.");
-            System.out.println("❌ dataController is null");
-            return;
-        }
-
-        var filteredData = dataController.getFilteredData();
-        if (filteredData == null || filteredData.isEmpty()) {
-            showError("Pivot Update", "No data loaded. Please load an Excel file first.");
-            System.out.println("❌ filteredData is null or empty");
-            return;
-        }
+    private void handleUpdatePivot() {
+        List<Map<String, String>> rows = requireRows();
+        if (rows == null) return;
 
         String rowGroup = pivotRowCombo.getValue();
-        String valMetric = pivotValueCombo.getValue();
-        String aggType = pivotAggCombo.getValue();
-
-        if (rowGroup == null || valMetric == null || aggType == null) {
-            showError("Pivot Update", "Please select Row, Value, and Aggregation fields.");
-            System.out.println("❌ Missing selections: rowGroup=" + rowGroup + ", valMetric=" + valMetric + ", aggType=" + aggType);
+        String valueColumn = pivotValueCombo.getValue();
+        String aggregation = pivotAggCombo.getValue();
+        if (rowGroup == null || valueColumn == null || aggregation == null) {
+            showError("Pivot Table", "Choose Rows, Values and Aggregation.");
             return;
         }
 
-        System.out.println("📊 Calculating pivot: rowGroup=" + rowGroup + ", valMetric=" + valMetric + ", aggType=" + aggType);
-        System.out.println("📊 Data size: " + filteredData.size() + " rows");
-
         try {
-            currentPivotResults = pivotService.calculatePivot(
-                    new ArrayList<>(filteredData), rowGroup, valMetric, aggType
-            );
-
-            System.out.println("📊 Pivot results: " + currentPivotResults.size() + " rows");
-
-            // Update the table
+            currentPivotResults = pivotService.calculatePivot(rows, rowGroup, valueColumn, aggregation);
             pivotTable.getItems().setAll(currentPivotResults);
-            pivotTable.refresh();
-
-            // Update charts with the same data
-            updateCharts();
-
-            System.out.println("✅ Pivot table updated with " + currentPivotResults.size() + " results");
-
+            setStatus("Pivot updated with " + currentPivotResults.size() + " groups.", "status-ok");
         } catch (Exception e) {
-            showError("Pivot Update", "Error calculating pivot: " + e.getMessage());
-            System.err.println("❌ Pivot error: " + e.getMessage());
-            e.printStackTrace();
+            logger.error("Pivot failed", e);
+            showError("Pivot Table", "The pivot could not be calculated. " + message(e));
         }
+    }
+
+    @FXML
+    private void handleClearPivot() {
+        currentPivotResults = List.of();
+        pivotTable.getItems().clear();
+        pivotRowCombo.getSelectionModel().clearSelection();
+        pivotValueCombo.getSelectionModel().clearSelection();
+        setStatus("Pivot cleared.", "status");
+    }
+
+    @FXML
+    private void handleAddPivotToDashboard() {
+        if (dashboardController == null || pivotTable.getItems().isEmpty()) {
+            showError("Add to Dashboard", "Update the pivot table first.");
+            return;
+        }
+        dashboardController.addTableToDashboard(pivotTable,
+                "Pivot Table, " + pivotRowCombo.getValue() + " by " + pivotValueCombo.getValue()
+                        + " (" + pivotAggCombo.getValue() + ")");
     }
 
     // ================================================================
@@ -580,150 +410,102 @@ public class ChartController {
     // ================================================================
 
     @FXML
-    public void handleUpdateBarChart() {
-        if (dataController == null || dataController.getFilteredData() == null) {
-            showError("Bar Chart Update", "No data loaded. Please load an Excel file first.");
-            return;
-        }
-        var filteredData = dataController.getFilteredData();
-
-        if (filteredData.isEmpty()) {
-            showError("Bar Chart Update", "No data loaded.");
-            return;
-        }
+    private void handleUpdateBarChart() {
+        List<Map<String, String>> rows = requireRows();
+        if (rows == null) return;
 
         String category = barChartCategoryCombo.getValue();
         String value = barChartValueCombo.getValue();
         String aggregation = barChartAggCombo.getValue();
         String groupBy = barChartGroupCombo.getValue();
-
         if (category == null || value == null || aggregation == null) {
-            showError("Bar Chart Update", "Please select Category and Value fields.");
+            showError("Bar Chart", "Choose Category, Value and Aggregation.");
             return;
         }
 
         try {
-            // Reset axes before updating
-            resetChartAxes();
-
-            List<PivotDataService.PivotResult> barData = pivotService.calculatePivot(
-                    new ArrayList<>(filteredData), category, value, aggregation
-            );
-
-            if (groupBy != null && !"None".equals(groupBy) && !groupBy.equals(category)) {
-                updateBarChartWithGrouping(barData, groupBy);
+            barChart.getData().clear();
+            if (groupBy != null && !NO_GROUP.equals(groupBy) && !groupBy.equals(category)) {
+                List<XYChart.Series<String, Number>> groups = groupedSeries(rows, category, value, aggregation, groupBy);
+                int shown = Math.min(groups.size(), MAX_GROUPS);
+                barChart.getData().addAll(groups.subList(0, shown));
+                barChart.setTitle(aggregation + " of " + value + " by " + category + " and " + groupBy);
+                String note = shown < groups.size() ? ", " + shown + " of " + groups.size() + " groups shown" : "";
+                setStatus("Bar chart updated with " + shown + " series" + note + ".", "status-ok");
             } else {
-                updateBarChart(barData);
+                barChart.getData().add(singleSeries(rows, category, value, aggregation));
+                barChart.setTitle(aggregation + " of " + value + " by " + category);
+                setStatus("Bar chart updated with " + barChart.getData().get(0).getData().size() + " bars.",
+                        "status-ok");
             }
-
-            // Force UI refresh
-            Platform.runLater(() -> {
-                barChart.layout();
-                barChart.requestLayout();
-            });
-
+            ((CategoryAxis) barChart.getXAxis()).setCategories(FXCollections.observableArrayList(categories(barChart)));
         } catch (Exception e) {
-            showError("Bar Chart Update", "Error updating bar chart: " + e.getMessage());
-            e.printStackTrace();
+            logger.error("Bar chart failed", e);
+            showError("Bar Chart", "The chart could not be drawn. " + message(e));
         }
     }
 
-    // ===== FIX: Updated bar chart rendering =====
-    private void updateBarChart(List<PivotDataService.PivotResult> data) {
-        barChart.getData().clear();
-
-        if (data == null || data.isEmpty()) {
-            barChart.setTitle("No data to display");
-            return;
-        }
-
+    private XYChart.Series<String, Number> singleSeries(List<Map<String, String>> rows, String category,
+                                                        String value, String aggregation) {
         XYChart.Series<String, Number> series = new XYChart.Series<>();
-        series.setName(barChartAggCombo.getValue() + " of " + barChartValueCombo.getValue());
-
-        // Find max value for axis scaling
-        double maxValue = 0;
-        for (PivotDataService.PivotResult res : data) {
-            double val = res.getValue() != null ? res.getValue() : 0;
-            if (val > maxValue) maxValue = val;
-            series.getData().add(new XYChart.Data<>(res.getGroup(), val));
+        series.setName(aggregation + " of " + value);
+        for (PivotResult result : pivotService.calculatePivot(rows, category, value, aggregation)) {
+            series.getData().add(new XYChart.Data<>(label(result.getGroup()), valueOf(result)));
         }
-
-        // Add series to chart
-        barChart.getData().add(series);
-
-        // Set title
-        barChart.setTitle(barChartAggCombo.getValue() + " of " + barChartValueCombo.getValue() +
-                " by " + barChartCategoryCombo.getValue());
-
-        // Configure Y axis with proper bounds
-        NumberAxis yAxis = (NumberAxis) barChart.getYAxis();
-        if (yAxis != null) {
-            yAxis.setAutoRanging(false);
-            yAxis.setLowerBound(0);
-            // Add 10% padding to the top
-            double upperBound = maxValue * 1.1;
-            if (upperBound < 10) upperBound = 10;
-            yAxis.setUpperBound(upperBound);
-            yAxis.setForceZeroInRange(true);
-        }
-
-        applyChartStyles(barChart);
+        return series;
     }
 
-    // ===== FIX: Updated grouped bar chart rendering =====
-    private void updateBarChartWithGrouping(List<PivotDataService.PivotResult> data, String groupBy) {
-        barChart.getData().clear();
+    /** One series per value of the group column, each pivoted by the category column. */
+    private List<XYChart.Series<String, Number>> groupedSeries(List<Map<String, String>> rows, String category,
+                                                               String value, String aggregation, String groupBy) {
+        Map<String, List<Map<String, String>>> byGroup = new LinkedHashMap<>();
+        for (Map<String, String> row : rows) {
+            byGroup.computeIfAbsent(label(row.get(groupBy)), k -> new ArrayList<>()).add(row);
+        }
 
-        if (data == null || data.isEmpty()) {
-            barChart.setTitle("No data to display");
+        List<XYChart.Series<String, Number>> groups = new ArrayList<>();
+        for (Map.Entry<String, List<Map<String, String>>> entry : byGroup.entrySet()) {
+            XYChart.Series<String, Number> series = new XYChart.Series<>();
+            series.setName(entry.getKey());
+            for (PivotResult result : pivotService.calculatePivot(entry.getValue(), category, value, aggregation)) {
+                series.getData().add(new XYChart.Data<>(label(result.getGroup()), valueOf(result)));
+            }
+            groups.add(series);
+        }
+        return groups;
+    }
+
+    /** Every category in first-seen order so bars line up across series. */
+    private static List<String> categories(BarChart<String, Number> chart) {
+        List<String> categories = new ArrayList<>();
+        for (XYChart.Series<String, Number> series : chart.getData()) {
+            for (XYChart.Data<String, Number> data : series.getData()) {
+                if (!categories.contains(data.getXValue())) {
+                    categories.add(data.getXValue());
+                }
+            }
+        }
+        return categories;
+    }
+
+    @FXML
+    private void handleClearBarChart() {
+        barChartCategoryCombo.getSelectionModel().clearSelection();
+        barChartValueCombo.getSelectionModel().clearSelection();
+        barChartGroupCombo.getSelectionModel().select(NO_GROUP);
+        barChart.getData().clear();
+        barChart.setTitle(PLACEHOLDER);
+        setStatus("Bar chart cleared.", "status");
+    }
+
+    @FXML
+    private void handleAddBarChartToDashboard() {
+        if (dashboardController == null || barChart.getData().isEmpty()) {
+            showError("Add to Dashboard", "Update the bar chart first.");
             return;
         }
-
-        // Group data by the grouping column
-        Map<String, List<PivotDataService.PivotResult>> groupedData = new LinkedHashMap<>();
-        for (PivotDataService.PivotResult res : data) {
-            groupedData.computeIfAbsent(res.getGroup(), k -> new ArrayList<>()).add(res);
-        }
-
-        // Find max value for axis scaling
-        double maxValue = 0;
-        for (List<PivotDataService.PivotResult> list : groupedData.values()) {
-            for (PivotDataService.PivotResult res : list) {
-                double val = res.getValue() != null ? res.getValue() : 0;
-                if (val > maxValue) maxValue = val;
-            }
-        }
-
-        List<String> groupKeys = new ArrayList<>(groupedData.keySet());
-        for (int i = 0; i < Math.min(groupKeys.size(), 10); i++) {
-            String group = groupKeys.get(i);
-            XYChart.Series<String, Number> series = new XYChart.Series<>();
-            series.setName(group);
-
-            for (PivotDataService.PivotResult res : groupedData.get(group)) {
-                double val = res.getValue() != null ? res.getValue() : 0;
-                series.getData().add(new XYChart.Data<>(res.getGroup(), val));
-            }
-
-            if (!series.getData().isEmpty()) {
-                barChart.getData().add(series);
-            }
-        }
-
-        barChart.setTitle("Grouped Bar Chart: " + barChartCategoryCombo.getValue() + " by " + groupBy);
-
-        // Configure Y axis with proper bounds
-        NumberAxis yAxis = (NumberAxis) barChart.getYAxis();
-        if (yAxis != null) {
-            yAxis.setAutoRanging(false);
-            yAxis.setLowerBound(0);
-            double upperBound = maxValue * 1.1;
-            if (upperBound < 10) upperBound = 10;
-            yAxis.setUpperBound(upperBound);
-            yAxis.setForceZeroInRange(true);
-        }
-
-        applyChartStyles(barChart);
+        dashboardController.addBarChartToDashboard(barChart, barChartCategoryCombo.getValue(),
+                barChartValueCombo.getValue(), barChartAggCombo.getValue());
     }
 
     // ================================================================
@@ -731,190 +513,58 @@ public class ChartController {
     // ================================================================
 
     @FXML
-    public void handleUpdatePieChart() {
-        if (dataController == null || dataController.getFilteredData() == null) {
-            showError("Pie Chart Update", "No data loaded. Please load an Excel file first.");
-            return;
-        }
-        var filteredData = dataController.getFilteredData();
-
-        if (filteredData.isEmpty()) {
-            showError("Pie Chart Update", "No data loaded.");
-            return;
-        }
+    private void handleUpdatePieChart() {
+        List<Map<String, String>> rows = requireRows();
+        if (rows == null) return;
 
         String category = pieChartCategoryCombo.getValue();
         String value = pieChartValueCombo.getValue();
         String aggregation = pieChartAggCombo.getValue();
-
         if (category == null || value == null || aggregation == null) {
-            showError("Pie Chart Update", "Please select Category and Value fields.");
+            showError("Pie Chart", "Choose Category, Value and Aggregation.");
             return;
         }
 
         try {
-            List<PivotDataService.PivotResult> pieData =
-                    pivotService.calculatePivot(new ArrayList<>(filteredData), category, value, aggregation);
-            updatePieChart(pieData);
-
-            Platform.runLater(() -> {
-                pieChart.layout();
-                pieChart.requestLayout();
-            });
-
-        } catch (Exception e) {
-            showError("Pie Chart Update", "Error updating pie chart: " + e.getMessage());
-            e.printStackTrace();
-        }
-    }
-
-    // ===== FIX: Updated pie chart rendering =====
-    private void updatePieChart(List<PivotDataService.PivotResult> data) {
-        ObservableList<PieChart.Data> pieData = FXCollections.observableArrayList();
-
-        if (data == null || data.isEmpty()) {
-            pieChart.setData(FXCollections.observableArrayList());
-            pieChart.setTitle("No data to display");
-            return;
-        }
-
-        for (PivotDataService.PivotResult res : data) {
-            double val = res.getValue() != null ? res.getValue() : 0;
-            if (val > 0) {
-                pieData.add(new PieChart.Data(res.getGroup(), val));
+            ObservableList<PieChart.Data> slices = FXCollections.observableArrayList();
+            for (PivotResult result : pivotService.calculatePivot(rows, category, value, aggregation)) {
+                if (valueOf(result) > 0) {
+                    slices.add(new PieChart.Data(label(result.getGroup()), valueOf(result)));
+                }
             }
+            pieChart.setData(slices);
+            pieChart.setTitle(aggregation + " of " + value + " by " + category);
+            setStatus("Pie chart updated with " + slices.size() + " slices.", "status-ok");
+        } catch (Exception e) {
+            logger.error("Pie chart failed", e);
+            showError("Pie Chart", "The chart could not be drawn. " + message(e));
         }
-
-        pieChart.setData(pieData);
-        pieChart.setTitle(pieChartAggCombo.getValue() + " of " + pieChartValueCombo.getValue() +
-                " by " + pieChartCategoryCombo.getValue());
-
-        // Ensure labels are visible
-        pieChart.setLabelsVisible(true);
-        pieChart.setClockwise(true);
-
-        applyChartStyles(pieChart);
-    }
-
-    // ================================================================
-    // ===== CLEAR METHODS =====
-    // ================================================================
-
-    @FXML
-    public void handleClearBarChart() {
-        barChartCategoryCombo.getSelectionModel().clearSelection();
-        barChartValueCombo.getSelectionModel().clearSelection();
-        barChartGroupCombo.getSelectionModel().select("None");
-        barChart.getData().clear();
-        barChart.setTitle("");
-
-        // Reset axes
-        NumberAxis yAxis = (NumberAxis) barChart.getYAxis();
-        if (yAxis != null) {
-            yAxis.setAutoRanging(true);
-            yAxis.setForceZeroInRange(false);
-            yAxis.setLowerBound(0);
-        }
-
-        Platform.runLater(() -> {
-            barChart.layout();
-            barChart.requestLayout();
-        });
     }
 
     @FXML
-    public void handleClearPieChart() {
+    private void handleClearPieChart() {
         pieChartCategoryCombo.getSelectionModel().clearSelection();
         pieChartValueCombo.getSelectionModel().clearSelection();
         pieChart.getData().clear();
-        pieChart.setTitle("");
-
-        Platform.runLater(() -> {
-            pieChart.layout();
-            pieChart.requestLayout();
-        });
+        pieChart.setTitle(PLACEHOLDER);
+        setStatus("Pie chart cleared.", "status");
     }
 
-    private void updateCharts() {
-        if (currentPivotResults != null && !currentPivotResults.isEmpty()) {
-            // Reset axes before updating
-            resetChartAxes();
-            updateBarChart(currentPivotResults);
-            updatePieChart(currentPivotResults);
-
-            Platform.runLater(() -> {
-                barChart.layout();
-                barChart.requestLayout();
-                pieChart.layout();
-                pieChart.requestLayout();
-            });
+    @FXML
+    private void handleAddPieChartToDashboard() {
+        if (dashboardController == null || pieChart.getData().isEmpty()) {
+            showError("Add to Dashboard", "Update the pie chart first.");
+            return;
         }
+        dashboardController.addPieChartToDashboard(pieChart, pieChartCategoryCombo.getValue(),
+                pieChartValueCombo.getValue(), pieChartAggCombo.getValue());
     }
 
-    // ================================================================
-    // ===== STYLES =====
-    // ================================================================
-
-    private void applyChartStyles(PieChart chart) {
-        if (chart.getData().isEmpty()) return;
-
-        List<String> colorList = Arrays.asList("#003366", "#FF6600", "#006633", "#CC0000", "#660099", "#3399FF", "#FFCC00");
-
-        Platform.runLater(() -> {
-            int i = 0;
-            for (PieChart.Data data : chart.getData()) {
-                Node node = data.getNode();
-                if (node != null) {
-                    node.setStyle("-fx-pie-color: " + colorList.get(i % colorList.size()) + ";");
-                }
-                i++;
-            }
-        });
-    }
-
-    private void applyChartStyles(BarChart<String, Number> chart) {
-        if (chart.getData().isEmpty()) return;
-
-        List<String> colorList = Arrays.asList("#003366", "#FF6600", "#006633", "#CC0000", "#660099", "#3399FF", "#FFCC00");
-
-        Platform.runLater(() -> {
-            int seriesIndex = 0;
-            for (XYChart.Series<String, Number> series : chart.getData()) {
-                int j = 0;
-                String color = colorList.get(seriesIndex % colorList.size());
-                for (XYChart.Data<String, Number> data : series.getData()) {
-                    Node node = data.getNode();
-                    if (node != null) {
-                        node.setStyle("-fx-bar-fill: " + color + ";");
-                        j++;
-                    }
-                }
-                seriesIndex++;
-            }
-        });
-    }
-
-    private <S> void setupAlternatingRows(TableView<S> table) {
-        table.setRowFactory(tv -> new TableRow<S>() {
-            @Override
-            protected void updateItem(S item, boolean empty) {
-                super.updateItem(item, empty);
-                if (item == null || empty) {
-                    setStyle("");
-                } else if (getIndex() % 2 == 0) {
-                    setStyle("-fx-background-color: white;");
-                } else {
-                    setStyle("-fx-background-color: #f9f9f9;");
-                }
-            }
-        });
-    }
-
-    private void showError(String title, String content) {
-        Alert alert = new Alert(Alert.AlertType.ERROR);
-        alert.setTitle(title);
-        alert.setHeaderText(null);
-        alert.setContentText(content);
-        alert.showAndWait();
+    private static String message(Throwable throwable) {
+        Throwable root = throwable;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        return root.getMessage() != null ? root.getMessage() : root.toString();
     }
 }

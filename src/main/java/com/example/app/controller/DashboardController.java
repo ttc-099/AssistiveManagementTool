@@ -65,6 +65,16 @@ public class DashboardController {
         refreshDashboard();
     }
 
+    /** Adds any table to the dashboard under the given title. */
+    public void addTableToDashboard(TableView<?> table, String title) {
+        if (table == null || table.getItems().isEmpty()) {
+            showError("Add to Dashboard", "Update the table first.");
+            return;
+        }
+        DashboardItem item = new DashboardItem("pivot", title, createClonedPivotTable(table), createRemoveButton());
+        addToDashboard(item);
+    }
+
     // ===== ADD TO DASHBOARD =====
     public void addPivotToDashboard(TableView<?> pivotTable, String rowGroup, String valueGroup, String aggType) {
         if (pivotTable == null || pivotTable.getItems().isEmpty()) {

@@ -9,16 +9,12 @@
       fx:controller="com.example.app.controller.UAListUpdaterController"
       fx:id="root" styleClass="tool-root" spacing="10">
 
-    <!-- Header -->
-    <HBox spacing="10" alignment="CENTER_LEFT">
-        <VBox spacing="2">
-            <Label text="UA List Updater" styleClass="tool-title"/>
-            <Label text="Builds the UA list for one intake from the main database and an existing UA list."
-                   wrapText="true" styleClass="tool-subtitle"/>
-        </VBox>
-        <Region HBox.hgrow="ALWAYS"/>
-        <Button text="Close" onAction="#handleClose" styleClass="btn,btn-secondary"/>
-    </HBox>
+    <!-- Header. The window's own close button ends the tool -->
+    <VBox spacing="2">
+        <Label text="UA List Updater" styleClass="tool-title"/>
+        <Label text="Builds the UA list for one intake from the main database and an existing UA list."
+               wrapText="true" styleClass="tool-subtitle"/>
+    </VBox>
 
     <!-- Files -->
     <HBox spacing="24" styleClass="card">

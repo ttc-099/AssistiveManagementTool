@@ -297,13 +297,6 @@ public class CountryAnalyserController {
         setStatus("Cleared. Load a file to begin.", "status");
     }
 
-    @FXML
-    private void handleClose() {
-        if (root.getScene() != null && root.getScene().getWindow() instanceof Stage stage) {
-            stage.close();
-        }
-    }
-
     private static String message(Throwable throwable) {
         Throwable root = throwable;
         while (root.getCause() != null && root.getCause() != root) {

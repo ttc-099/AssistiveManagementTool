@@ -15,7 +15,6 @@ import javafx.scene.control.*;
 import javafx.scene.layout.VBox;
 import javafx.stage.DirectoryChooser;
 import javafx.stage.FileChooser;
-import javafx.stage.Stage;
 import javafx.stage.Window;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -330,13 +329,6 @@ public class RegionMassAdderController {
     private void updateCountLabels() {
         fileCountLabel.setText(selectedFiles.size() + (selectedFiles.size() == 1 ? " file" : " files"));
         processedCountLabel.setText(processedResults.size() + " processed");
-    }
-
-    @FXML
-    private void handleClose() {
-        if (root.getScene() != null && root.getScene().getWindow() instanceof Stage stage) {
-            stage.close();
-        }
     }
 
     private static String message(Throwable throwable) {

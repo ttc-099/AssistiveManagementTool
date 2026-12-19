@@ -9,12 +9,8 @@
       fx:controller="com.example.app.controller.RegionAnalyserController"
       fx:id="root" styleClass="tool-root" spacing="10">
 
-    <!-- Header -->
-    <HBox spacing="10" alignment="CENTER_LEFT">
-        <Label text="Region Analyser" styleClass="tool-title"/>
-        <Region HBox.hgrow="ALWAYS"/>
-        <Button text="Close" onAction="#handleClose" styleClass="btn,btn-secondary"/>
-    </HBox>
+    <!-- Header. The window's own close button ends the tool -->
+    <Label text="Region Analyser" styleClass="tool-title"/>
     <Label text="Compares two application years by region for Foundation and UGPG programmes. Each workbook needs an FY data sheet, a UGPG data sheet, or both."
            wrapText="true" styleClass="tool-subtitle"/>
 
@@ -48,9 +44,9 @@
     <!-- Years -->
     <HBox spacing="14" alignment="CENTER_LEFT" styleClass="card">
         <Label text="Application year 1" styleClass="field-label"/>
-        <TextField fx:id="year1Field" prefWidth="110" promptText="2025"/>
+        <TextField fx:id="year1Field" prefWidth="110" promptText="YYYY"/>
         <Label text="Application year 2" styleClass="field-label"/>
-        <TextField fx:id="year2Field" prefWidth="110" promptText="2026"/>
+        <TextField fx:id="year2Field" prefWidth="110" promptText="YYYY"/>
         <Region HBox.hgrow="ALWAYS"/>
         <Button fx:id="generateBtn" text="Generate Report" onAction="#handleGenerate" styleClass="btn,btn-add"
                 disable="true"/>

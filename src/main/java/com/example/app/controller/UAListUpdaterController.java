@@ -13,7 +13,6 @@ import javafx.fxml.FXML;
 import javafx.scene.control.*;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
-import javafx.stage.Stage;
 import javafx.stage.Window;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -330,13 +329,6 @@ public class UAListUpdaterController {
     /** Windows rejects these characters in file names. */
     private static String windowsSafe(String text) {
         return (text == null ? "intake" : text).trim().replaceAll("[\\\\/:*?\"<>|]", "-");
-    }
-
-    @FXML
-    private void handleClose() {
-        if (root.getScene() != null && root.getScene().getWindow() instanceof Stage stage) {
-            stage.close();
-        }
     }
 
     private static String message(Throwable throwable) {

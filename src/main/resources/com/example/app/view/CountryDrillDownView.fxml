@@ -9,12 +9,8 @@
       fx:controller="com.example.app.controller.CountryDrillDownController"
       styleClass="tool-root" spacing="12">
 
-    <!-- Header -->
-    <HBox spacing="10" alignment="CENTER_LEFT">
-        <Label fx:id="titleLabel" text="Course breakdown" styleClass="tool-title"/>
-        <Region HBox.hgrow="ALWAYS"/>
-        <Button text="Close" onAction="#handleClose" styleClass="btn,btn-secondary"/>
-    </HBox>
+    <!-- Header. The window's own close button ends the tool -->
+    <Label fx:id="titleLabel" text="Course breakdown" styleClass="tool-title"/>
 
     <Label fx:id="summaryLabel" text="" wrapText="true" styleClass="tool-subtitle"/>
 

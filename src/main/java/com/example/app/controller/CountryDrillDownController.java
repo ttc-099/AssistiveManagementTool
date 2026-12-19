@@ -7,7 +7,6 @@ import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.fxml.FXML;
 import javafx.scene.control.*;
-import javafx.stage.Stage;
 
 /** Course breakdown for one country, opened from the Country Analyser tables. */
 public class CountryDrillDownController {
@@ -72,12 +71,5 @@ public class CountryDrillDownController {
 
         // Only the FY data sheet records an intake per course
         intakeCol.setVisible("FY data".equals(breakdown.getSheetName()));
-    }
-
-    @FXML
-    private void handleClose() {
-        if (titleLabel.getScene() != null && titleLabel.getScene().getWindow() instanceof Stage stage) {
-            stage.close();
-        }
     }
 }

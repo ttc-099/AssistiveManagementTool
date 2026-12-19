@@ -17,7 +17,6 @@ import javafx.fxml.FXML;
 import javafx.scene.control.*;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
-import javafx.stage.Stage;
 import javafx.stage.Window;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -136,7 +135,7 @@ public class RegionAnalyserController {
         String year1 = year1Field.getText() == null ? "" : year1Field.getText().trim();
         String year2 = year2Field.getText() == null ? "" : year2Field.getText().trim();
         if (year1.isEmpty() || year2.isEmpty()) return null;
-        if (!isYear(year1) || !isYear(year2)) return "Enter each year as four digits, for example 2025.";
+        if (!isYear(year1) || !isYear(year2)) return "Enter each year as four digits.";
         if (year1.equals(year2)) return "Enter two different years.";
         return null;
     }
@@ -479,13 +478,6 @@ public class RegionAnalyserController {
         Thread thread = new Thread(task, "region-export");
         thread.setDaemon(true);
         thread.start();
-    }
-
-    @FXML
-    private void handleClose() {
-        if (root.getScene() != null && root.getScene().getWindow() instanceof Stage stage) {
-            stage.close();
-        }
     }
 
     private static String message(Throwable throwable) {

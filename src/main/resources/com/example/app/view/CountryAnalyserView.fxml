@@ -9,12 +9,8 @@
       fx:controller="com.example.app.controller.CountryAnalyserController"
       fx:id="root" styleClass="tool-root" spacing="10">
 
-    <!-- Header -->
-    <HBox spacing="10" alignment="CENTER_LEFT">
-        <Label text="Country Analyser" styleClass="tool-title"/>
-        <Region HBox.hgrow="ALWAYS"/>
-        <Button text="Close" onAction="#handleClose" styleClass="btn,btn-secondary"/>
-    </HBox>
+    <!-- Header. The window's own close button ends the tool -->
+    <Label text="Country Analyser" styleClass="tool-title"/>
     <Label text="Counts applications by country in the FY data and UGPG data sheets."
            wrapText="true" styleClass="tool-subtitle"/>
 

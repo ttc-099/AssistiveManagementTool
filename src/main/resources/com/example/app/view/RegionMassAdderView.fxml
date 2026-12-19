@@ -9,16 +9,12 @@
       fx:controller="com.example.app.controller.RegionMassAdderController"
       fx:id="root" styleClass="tool-root" spacing="10">
 
-    <!-- Header -->
-    <HBox spacing="10" alignment="CENTER_LEFT">
-        <VBox spacing="2">
-            <Label text="Region Mass Adder" styleClass="tool-title"/>
-            <Label text="Adds a Region column to the FY data and UGPG data sheets of each workbook and fills it from the country to region mapping."
-                   wrapText="true" styleClass="tool-subtitle"/>
-        </VBox>
-        <Region HBox.hgrow="ALWAYS"/>
-        <Button text="Close" onAction="#handleClose" styleClass="btn,btn-secondary"/>
-    </HBox>
+    <!-- Header. The window's own close button ends the tool -->
+    <VBox spacing="2">
+        <Label text="Region Mass Adder" styleClass="tool-title"/>
+        <Label text="Adds a Region column to the FY data and UGPG data sheets of each workbook and fills it from the country to region mapping."
+               wrapText="true" styleClass="tool-subtitle"/>
+    </VBox>
 
     <HBox spacing="12" VBox.vgrow="ALWAYS">
 

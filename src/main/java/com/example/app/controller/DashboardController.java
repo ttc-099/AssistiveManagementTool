@@ -131,14 +131,7 @@ public class DashboardController {
         table.getStyleClass().addAll(original.getStyleClass());
 
         for (TableColumn<?, ?> col : original.getColumns()) {
-            TableColumn<Object, Object> newCol = new TableColumn<>(col.getText());
-            Callback factory = col.getCellValueFactory();
-            if (factory != null) {
-                newCol.setCellValueFactory(factory);
-            }
-            newCol.getStyleClass().addAll(col.getStyleClass());
-            newCol.setPrefWidth(col.getPrefWidth());
-            table.getColumns().add(newCol);
+            copyLeafColumns(table, col, "");
         }
 
         Callback rowFactory = original.getRowFactory();
@@ -147,6 +140,26 @@ public class DashboardController {
         }
         table.setItems(FXCollections.observableArrayList(original.getItems()));
         return table;
+    }
+
+    /** Grouped columns are flattened to their leaves, since a slide shows one header row. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void copyLeafColumns(TableView<Object> table, TableColumn<?, ?> column, String parentText) {
+        if (!column.getColumns().isEmpty()) {
+            for (TableColumn<?, ?> child : column.getColumns()) {
+                copyLeafColumns(table, child, column.getText());
+            }
+            return;
+        }
+        String text = parentText.isEmpty() ? column.getText() : parentText + " " + column.getText();
+        TableColumn<Object, Object> copy = new TableColumn<>(text);
+        Callback factory = column.getCellValueFactory();
+        if (factory != null) {
+            copy.setCellValueFactory(factory);
+        }
+        copy.getStyleClass().addAll(column.getStyleClass());
+        copy.setPrefWidth(column.getPrefWidth());
+        table.getColumns().add(copy);
     }
 
     private BarChart<String, Number> cloneBarChart(BarChart<String, Number> original) {

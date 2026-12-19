@@ -56,7 +56,6 @@ public class MainController {
     public void initialize() {
         chartViewController.setDataController(dataViewController);
         chartViewController.setDashboardController(dashboardViewController);
-        dashboardViewController.setChartController(chartViewController);
         aiChatViewController.setDataController(dataViewController);
 
         // Footer counts follow the table

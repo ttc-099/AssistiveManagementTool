@@ -3,24 +3,43 @@ package com.example.app.controller;
 import com.example.app.service.addTools.regions.RegionAnalyserService;
 import com.example.app.service.addTools.regions.RegionAnalyserService.AnalysisResult;
 import com.example.app.service.addTools.regions.RegionAnalyserService.RegionData;
+import com.example.app.util.Ui;
+import javafx.beans.binding.Bindings;
+import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.SimpleBooleanProperty;
+import javafx.beans.property.SimpleIntegerProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
-import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
+import javafx.collections.transformation.SortedList;
+import javafx.concurrent.Task;
 import javafx.fxml.FXML;
 import javafx.scene.control.*;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
+import javafx.stage.Window;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.File;
-import java.util.*;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
+/** Region Analyser tool. Compares two application years by region across the loaded workbooks. */
 public class RegionAnalyserController {
 
-    private static final String DEBUG_PREFIX = "🔍 [RegionAnalyserController]";
+    private static final Logger logger = LoggerFactory.getLogger(RegionAnalyserController.class);
+    private static final String TOTAL = "Total";
 
-    @FXML private VBox mainContainer;
+    @FXML private VBox root;
     @FXML private Label statusLabel;
     @FXML private Label fileCountLabel;
     @FXML private Label selectedFileLabel;
@@ -30,394 +49,303 @@ public class RegionAnalyserController {
     @FXML private ProgressBar progressBar;
     @FXML private TextField year1Field;
     @FXML private TextField year2Field;
+    @FXML private Button addFilesBtn;
+    @FXML private Button removeFileBtn;
+    @FXML private Button clearFilesBtn;
     @FXML private Button generateBtn;
     @FXML private Button exportBtn;
     @FXML private ListView<File> fileListView;
     @FXML private TableView<Map<String, String>> previewTable;
 
-    private final ObservableList<File> loadedFiles = FXCollections.observableArrayList();
-    private AnalysisResult analysisResult;
     private final RegionAnalyserService analyserService = new RegionAnalyserService();
+    private final ObservableList<File> loadedFiles = FXCollections.observableArrayList();
+    private final Set<String> loadedPaths = new LinkedHashSet<>();
+    private final BooleanProperty busy = new SimpleBooleanProperty(false);
+    private final BooleanProperty hasResult = new SimpleBooleanProperty(false);
+    /** Files are loaded and both years are valid. */
+    private final BooleanProperty ready = new SimpleBooleanProperty(false);
+    private AnalysisResult analysisResult;
+    /** The years the last analysis used. Export reads them, not the text fields. */
+    private String analysedYear1 = "";
+    private String analysedYear2 = "";
 
     @FXML
     public void initialize() {
-        System.out.println(DEBUG_PREFIX + " ========================================");
-        System.out.println(DEBUG_PREFIX + " INITIALIZING RegionAnalyserController");
-        System.out.println(DEBUG_PREFIX + " ========================================");
-
-        exportBtn.setDisable(true);
-        generateBtn.setDisable(true);
-
         fileListView.setItems(loadedFiles);
+        fileListView.setCellFactory(lv -> new ListCell<>() {
+            @Override
+            protected void updateItem(File file, boolean empty) {
+                super.updateItem(file, empty);
+                if (empty || file == null) {
+                    setText(null);
+                    setTooltip(null);
+                } else {
+                    setText(file.getName());
+                    setTooltip(new Tooltip(file.getAbsolutePath()));
+                }
+            }
+        });
         fileListView.getSelectionModel().selectedItemProperty().addListener((obs, oldVal, newVal) -> {
             if (newVal != null) {
-                System.out.println(DEBUG_PREFIX + " File selected in ListView: " + newVal.getName());
                 selectedFileLabel.setText(newVal.getName());
-                updateFileInfo(newVal);
+                selectedFileLabel.setTooltip(new Tooltip(newVal.getAbsolutePath()));
+                showSheetNames(newVal);
             }
         });
 
-        // Enable generate when files are loaded and years are entered
-        year1Field.textProperty().addListener((obs, oldVal, newVal) -> {
-            System.out.println(DEBUG_PREFIX + " Year1 field changed: '" + oldVal + "' -> '" + newVal + "'");
+        loadedFiles.addListener((javafx.collections.ListChangeListener<File>) c -> {
+            fileCountLabel.setText(loadedFiles.size() + (loadedFiles.size() == 1 ? " file loaded" : " files loaded"));
             checkGenerateReady();
         });
-        year2Field.textProperty().addListener((obs, oldVal, newVal) -> {
-            System.out.println(DEBUG_PREFIX + " Year2 field changed: '" + oldVal + "' -> '" + newVal + "'");
-            checkGenerateReady();
-        });
-        loadedFiles.addListener((ListChangeListener<File>) c -> {
-            System.out.println(DEBUG_PREFIX + " Loaded files list changed. New size: " + loadedFiles.size());
-            fileCountLabel.setText(loadedFiles.size() + " files loaded");
-            checkGenerateReady();
-        });
+        year1Field.textProperty().addListener((obs, oldVal, newVal) -> checkGenerateReady());
+        year2Field.textProperty().addListener((obs, oldVal, newVal) -> checkGenerateReady());
 
-        statusLabel.setText("Load files and enter years to begin.");
-        statusLabel.setStyle("-fx-text-fill: #6c757d;");
-        progressBar.setVisible(false);
-        progressLabel.setText("");
+        addFilesBtn.disableProperty().bind(busy);
+        removeFileBtn.disableProperty().bind(busy);
+        clearFilesBtn.disableProperty().bind(busy);
+        fileListView.disableProperty().bind(busy);
+        year1Field.disableProperty().bind(busy);
+        year2Field.disableProperty().bind(busy);
+        generateBtn.disableProperty().bind(Bindings.or(busy, ready.not()));
+        exportBtn.disableProperty().bind(Bindings.or(busy, hasResult.not()));
 
-        System.out.println(DEBUG_PREFIX + " Initialization complete.");
-        System.out.println(DEBUG_PREFIX + " ========================================");
+        progressBar.setProgress(0);
+        progressBar.visibleProperty().bind(busy);
+        progressBar.managedProperty().bind(busy);
+
+        previewTable.setPlaceholder(new Label("Load files, enter two years and click Generate Report."));
+        setStatus("Load files and enter two application years.", "status");
+    }
+
+    private Window owner() {
+        return Ui.ownerOf(root);
+    }
+
+    private void setStatus(String text, String styleClass) {
+        statusLabel.setText(text);
+        statusLabel.getStyleClass().setAll("status", styleClass);
+    }
+
+    // ===== YEARS =====
+
+    private static boolean isYear(String text) {
+        return text != null && text.matches("\\d{4}");
+    }
+
+    private String yearProblem() {
+        String year1 = year1Field.getText() == null ? "" : year1Field.getText().trim();
+        String year2 = year2Field.getText() == null ? "" : year2Field.getText().trim();
+        if (year1.isEmpty() || year2.isEmpty()) return null;
+        if (!isYear(year1) || !isYear(year2)) return "Enter each year as four digits, for example 2025.";
+        if (year1.equals(year2)) return "Enter two different years.";
+        return null;
     }
 
     private void checkGenerateReady() {
-        boolean hasFiles = !loadedFiles.isEmpty();
-        boolean hasYears = !year1Field.getText().trim().isEmpty() &&
-                !year2Field.getText().trim().isEmpty();
-        boolean ready = hasFiles && hasYears;
-
-        System.out.println(DEBUG_PREFIX + " checkGenerateReady: hasFiles=" + hasFiles +
-                ", hasYears=" + hasYears + ", ready=" + ready);
-
-        generateBtn.setDisable(!ready);
+        String year1 = year1Field.getText() == null ? "" : year1Field.getText().trim();
+        String year2 = year2Field.getText() == null ? "" : year2Field.getText().trim();
+        String problem = yearProblem();
+        ready.set(!loadedFiles.isEmpty() && !year1.isEmpty() && !year2.isEmpty() && problem == null);
+        if (problem != null) {
+            setStatus(problem, "status-warn");
+        }
     }
 
-    private void updateFileInfo(File file) {
-        System.out.println(DEBUG_PREFIX + " updateFileInfo: Reading sheet info for: " + file.getName());
+    // ===== FILE LIST =====
+
+    @FXML
+    private void handleAddFiles() {
+        FileChooser fileChooser = new FileChooser();
+        fileChooser.setTitle("Select Excel Files");
+        fileChooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Excel Files", "*.xlsx", "*.xls"));
+        List<File> files = fileChooser.showOpenMultipleDialog(owner());
+        if (files == null || files.isEmpty()) return;
+
+        int added = 0;
+        int duplicates = 0;
+        List<File> fresh = new ArrayList<>();
+        for (File file : files) {
+            String path = canonicalPath(file);
+            if (path != null && !loadedPaths.add(path)) {
+                duplicates++;
+                continue;
+            }
+            loadedFiles.add(file);
+            fresh.add(file);
+            added++;
+        }
+
+        if (fileListView.getSelectionModel().getSelectedItem() == null && !fresh.isEmpty()) {
+            fileListView.getSelectionModel().select(fresh.get(0));
+        }
+
+        String message = "Added " + added + (added == 1 ? " file" : " files") + ".";
+        if (duplicates > 0) {
+            message += " " + duplicates + (duplicates == 1 ? " file was" : " files were") + " already in the list.";
+        }
+        setStatus(message + " Enter two years and click Generate Report.", "status-info");
+    }
+
+    private static String canonicalPath(File file) {
         try {
-            List<String> sheets = analyserService.getSheetNames(file);
-            System.out.println(DEBUG_PREFIX + " updateFileInfo: Found " + sheets.size() + " sheets: " + sheets);
-            sheetsFoundLabel.setText(String.join(", ", sheets));
-        } catch (Exception e) {
-            System.err.println(DEBUG_PREFIX + " updateFileInfo: ERROR reading file: " + e.getMessage());
-            e.printStackTrace();
-            sheetsFoundLabel.setText("Error reading file");
+            return file.getCanonicalFile().getPath();
+        } catch (IOException e) {
+            return file.getAbsolutePath();
         }
     }
 
     @FXML
-    private void handleAddFiles() {
-        System.out.println(DEBUG_PREFIX + " ========================================");
-        System.out.println(DEBUG_PREFIX + " handleAddFiles: User clicked Add Files");
-        System.out.println(DEBUG_PREFIX + " ========================================");
-
-        FileChooser fileChooser = new FileChooser();
-        fileChooser.getExtensionFilters().add(
-                new FileChooser.ExtensionFilter("Excel Files", "*.xlsx", "*.xls")
-        );
-        fileChooser.setTitle("Select Excel Files");
-
-        List<File> files = fileChooser.showOpenMultipleDialog(null);
-        if (files != null && !files.isEmpty()) {
-            System.out.println(DEBUG_PREFIX + " handleAddFiles: User selected " + files.size() + " file(s):");
-            for (File f : files) {
-                System.out.println(DEBUG_PREFIX + "   - " + f.getName() + " (" + f.length() + " bytes)");
-            }
-
-            loadedFiles.addAll(files);
-            if (!loadedFiles.isEmpty()) {
-                fileListView.getSelectionModel().select(0);
-                System.out.println(DEBUG_PREFIX + " handleAddFiles: Selected first file: " + loadedFiles.get(0).getName());
-            }
-            statusLabel.setText("Added " + files.size() + " file(s). Enter years and click Generate.");
-            statusLabel.setStyle("-fx-text-fill: #17a2b8;");
-        } else {
-            System.out.println(DEBUG_PREFIX + " handleAddFiles: No files selected by user.");
+    private void handleRemoveFile() {
+        File selected = fileListView.getSelectionModel().getSelectedItem();
+        if (selected == null) return;
+        loadedPaths.remove(canonicalPath(selected));
+        loadedFiles.remove(selected);
+        if (loadedFiles.isEmpty()) {
+            selectedFileLabel.setText("None");
+            selectedFileLabel.setTooltip(null);
+            sheetsFoundLabel.setText("-");
         }
-        System.out.println(DEBUG_PREFIX + " handleAddFiles: Complete. Total files: " + loadedFiles.size());
-        System.out.println(DEBUG_PREFIX + " ========================================");
+        setStatus("Removed " + selected.getName() + ".", "status");
     }
 
     @FXML
     private void handleClearFiles() {
-        System.out.println(DEBUG_PREFIX + " ========================================");
-        System.out.println(DEBUG_PREFIX + " handleClearFiles: Clearing all loaded files");
-        System.out.println(DEBUG_PREFIX + " handleClearFiles: Previously had " + loadedFiles.size() + " files");
-
         loadedFiles.clear();
-        fileListView.getSelectionModel().clearSelection();
+        loadedPaths.clear();
         selectedFileLabel.setText("None");
+        selectedFileLabel.setTooltip(null);
         sheetsFoundLabel.setText("-");
+        clearResults();
+        setStatus("Cleared all files.", "status");
+    }
+
+    private void clearResults() {
+        analysisResult = null;
+        hasResult.set(false);
         previewTable.getItems().clear();
         previewTable.getColumns().clear();
-        analysisResult = null;
-        exportBtn.setDisable(true);
+        previewTable.setPlaceholder(new Label("Load files, enter two years and click Generate Report."));
         rowCountLabel.setText("0 rows");
-        statusLabel.setText("Cleared all files.");
-        statusLabel.setStyle("-fx-text-fill: #6c757d;");
-
-        System.out.println(DEBUG_PREFIX + " handleClearFiles: Complete. Files cleared.");
-        System.out.println(DEBUG_PREFIX + " ========================================");
+        progressLabel.setText("");
     }
+
+    /** Sheet names are read off the FX thread because opening a workbook is slow. */
+    private void showSheetNames(File file) {
+        sheetsFoundLabel.setText("Reading sheets");
+        Task<List<String>> task = new Task<>() {
+            @Override
+            protected List<String> call() throws Exception {
+                return analyserService.getSheetNames(file);
+            }
+        };
+        task.setOnSucceeded(e -> {
+            if (file.equals(fileListView.getSelectionModel().getSelectedItem())) {
+                sheetsFoundLabel.setText(String.join(", ", task.getValue()));
+            }
+        });
+        task.setOnFailed(e -> {
+            logger.error("Could not read sheet names from {}", file.getName(), task.getException());
+            if (file.equals(fileListView.getSelectionModel().getSelectedItem())) {
+                sheetsFoundLabel.setText("The file could not be read");
+            }
+        });
+        Thread thread = new Thread(task, "region-sheet-names");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    // ===== ANALYSIS =====
 
     @FXML
     private void handleGenerate() {
-        System.out.println(DEBUG_PREFIX + " ========================================");
-        System.out.println(DEBUG_PREFIX + " handleGenerate: STARTING ANALYSIS");
-        System.out.println(DEBUG_PREFIX + " ========================================");
-
-        if (loadedFiles.isEmpty()) {
-            System.err.println(DEBUG_PREFIX + " handleGenerate: ERROR - No files loaded!");
-            statusLabel.setText("Please load at least one Excel file.");
-            statusLabel.setStyle("-fx-text-fill: #dc3545;");
-            return;
-        }
-
+        if (loadedFiles.isEmpty() || busy.get()) return;
         String year1 = year1Field.getText().trim();
         String year2 = year2Field.getText().trim();
-
-        System.out.println(DEBUG_PREFIX + " handleGenerate: Year1 = '" + year1 + "'");
-        System.out.println(DEBUG_PREFIX + " handleGenerate: Year2 = '" + year2 + "'");
-        System.out.println(DEBUG_PREFIX + " handleGenerate: Files to process = " + loadedFiles.size());
-
-        if (year1.isEmpty() || year2.isEmpty()) {
-            System.err.println(DEBUG_PREFIX + " handleGenerate: ERROR - Years not entered!");
-            statusLabel.setText("Please enter both Application Year 1 and Year 2.");
-            statusLabel.setStyle("-fx-text-fill: #dc3545;");
+        String problem = yearProblem();
+        if (problem != null || year1.isEmpty() || year2.isEmpty()) {
+            setStatus(problem != null ? problem : "Enter both years.", "status-error");
             return;
         }
 
-        // Log all files being processed
-        System.out.println(DEBUG_PREFIX + " handleGenerate: Files to be processed:");
-        for (int i = 0; i < loadedFiles.size(); i++) {
-            File f = loadedFiles.get(i);
-            System.out.println(DEBUG_PREFIX + "   [" + (i + 1) + "] " + f.getName() +
-                    " (path: " + f.getAbsolutePath() + ")");
-        }
+        busy.set(true);
+        hasResult.set(false);
+        setStatus("Analysing " + loadedFiles.size() + (loadedFiles.size() == 1 ? " file" : " files") + ".",
+                "status-info");
 
-        try {
-            statusLabel.setText("Analysing " + loadedFiles.size() + " file(s)...");
-            statusLabel.setStyle("-fx-text-fill: #17a2b8;");
-            generateBtn.setDisable(true);
-            progressBar.setVisible(true);
-            progressBar.setProgress(0);
-            progressLabel.setText("Processing...");
-
-            System.out.println(DEBUG_PREFIX + " handleGenerate: Calling analyserService.analyseFiles()...");
-
-            // Process all files with the two years
-            analysisResult = analyserService.analyseFiles(
-                    new ArrayList<>(loadedFiles),
-                    year1,
-                    year2,
-                    progress -> {
-                        // Update progress
-                        javafx.application.Platform.runLater(() -> {
-                            progressBar.setProgress(progress);
-                            int percent = (int) (progress * 100);
-                            progressLabel.setText("Processing... " + percent + "%");
-                            System.out.println(DEBUG_PREFIX + " handleGenerate: Progress update: " + percent + "%");
-                        });
-                    }
-            );
-
-            System.out.println(DEBUG_PREFIX + " handleGenerate: analyseFiles() completed successfully!");
-            System.out.println(DEBUG_PREFIX + " handleGenerate: AnalysisResult details:");
-            System.out.println(DEBUG_PREFIX + "   - Total regions found: " + analysisResult.getTotalRegions());
-            System.out.println(DEBUG_PREFIX + "   - Years: " + analysisResult.getYears());
-            System.out.println(DEBUG_PREFIX + "   - Region data keys: " + analysisResult.getRegionData().keySet());
-
-            // Log some sample data
-            if (!analysisResult.getRegionData().isEmpty()) {
-                Map.Entry<String, RegionData> firstEntry = analysisResult.getRegionData().entrySet().iterator().next();
-                RegionData sampleData = firstEntry.getValue();
-                System.out.println(DEBUG_PREFIX + "   - Sample region data for '" + firstEntry.getKey() + "':");
-                System.out.println(DEBUG_PREFIX + "       Foundation Apps " + year1 + ": " + sampleData.getFoundationApps(year1));
-                System.out.println(DEBUG_PREFIX + "       Foundation Apps " + year2 + ": " + sampleData.getFoundationApps(year2));
-                System.out.println(DEBUG_PREFIX + "       Foundation Offers " + year1 + ": " + sampleData.getFoundationOffers(year1));
-                System.out.println(DEBUG_PREFIX + "       Foundation Offers " + year2 + ": " + sampleData.getFoundationOffers(year2));
-                System.out.println(DEBUG_PREFIX + "       UGPG Apps " + year1 + ": " + sampleData.getUgpgApps(year1));
-                System.out.println(DEBUG_PREFIX + "       UGPG Apps " + year2 + ": " + sampleData.getUgpgApps(year2));
+        List<File> files = new ArrayList<>(loadedFiles);
+        Task<AnalysisResult> task = new Task<>() {
+            @Override
+            protected AnalysisResult call() throws Exception {
+                return analyserService.analyseFiles(files, year1, year2, progress -> updateProgress(progress, 1.0));
             }
-
-            // Render the table with dynamic years
-            System.out.println(DEBUG_PREFIX + " handleGenerate: Rendering analysis table...");
+        };
+        progressBar.progressProperty().bind(task.progressProperty());
+        progressLabel.textProperty().bind(Bindings.createStringBinding(
+                () -> task.getProgress() < 0 ? "" : "Processing " + (int) Math.round(task.getProgress() * 100) + "%",
+                task.progressProperty()));
+        task.setOnSucceeded(e -> {
+            analysisResult = task.getValue();
+            analysedYear1 = year1;
+            analysedYear2 = year2;
             renderAnalysisTable(analysisResult, year1, year2);
-
-            statusLabel.setText("✓ Analysis complete. " + analysisResult.getTotalRegions() + " regions found.");
-            statusLabel.setStyle("-fx-text-fill: #28a745;");
-            exportBtn.setDisable(false);
-            progressBar.setVisible(false);
-            progressLabel.setText("");
-
-            System.out.println(DEBUG_PREFIX + " handleGenerate: ANALYSIS COMPLETE - SUCCESS");
-            System.out.println(DEBUG_PREFIX + " ========================================");
-
-        } catch (Exception e) {
-            System.err.println(DEBUG_PREFIX + " handleGenerate: ERROR - " + e.getMessage());
-            e.printStackTrace();
-            statusLabel.setText("Error analysing data: " + e.getMessage());
-            statusLabel.setStyle("-fx-text-fill: #dc3545;");
-            progressBar.setVisible(false);
-            progressLabel.setText("");
-        } finally {
-            generateBtn.setDisable(false);
-        }
+            hasResult.set(true);
+            busy.set(false);
+            setStatus("Analysis complete with " + analysisResult.getTotalRegions() + " regions.", "status-ok");
+        });
+        task.setOnFailed(e -> {
+            busy.set(false);
+            logger.error("Region analysis failed", task.getException());
+            Ui.showError(owner(), "Region Analysis",
+                    "The files could not be analysed. " + message(task.getException()));
+            setStatus("Analysis failed.", "status-error");
+        });
+        Thread thread = new Thread(task, "region-analysis");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private void renderAnalysisTable(AnalysisResult result, String year1, String year2) {
-        System.out.println(DEBUG_PREFIX + " ========================================");
-        System.out.println(DEBUG_PREFIX + " renderAnalysisTable: Building table view");
-        System.out.println(DEBUG_PREFIX + " renderAnalysisTable: Year1 = " + year1 + ", Year2 = " + year2);
-        System.out.println(DEBUG_PREFIX + " renderAnalysisTable: Regions count = " + result.getRegionData().size());
-
-        previewTable.getItems().clear();
         previewTable.getColumns().clear();
 
-        // Get all regions
-        List<String> regions = new ArrayList<>(result.getRegionData().keySet());
-        Collections.sort(regions);
-        System.out.println(DEBUG_PREFIX + " renderAnalysisTable: Sorted regions: " + regions);
-
-        // Add "Total" as last row
-        regions.add("Total");
-        System.out.println(DEBUG_PREFIX + " renderAnalysisTable: Added 'Total' row");
-
-        // Create columns with dynamic year names
-        TableColumn<Map<String, String>, String> regionCol = new TableColumn<>("Region");
-        regionCol.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().get("Region")));
-        regionCol.setPrefWidth(150);
-        regionCol.setStyle("-fx-font-weight: bold; -fx-background-color: #f8f9fa;");
+        TableColumn<Map<String, String>, String> regionCol = column("Region", "Region", false, "col-region");
         regionCol.setSortable(false);
+        regionCol.setPrefWidth(160);
 
-        // Foundation Programmes section
-        TableColumn<Map<String, String>, String> foundationHeader = new TableColumn<>("Foundation Programmes");
-        foundationHeader.setStyle("-fx-background-color: #0072B2; -fx-text-fill: white; -fx-font-weight: bold; -fx-alignment: CENTER;");
-
-        // Applications
-        TableColumn<Map<String, String>, String> foundationApps = new TableColumn<>("Applications");
-        foundationApps.setStyle("-fx-background-color: #E8F4FD; -fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> foundationAppsYear1 = new TableColumn<>(year1);
-        foundationAppsYear1.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("Foundation_Apps_" + year1, "0")));
-        foundationAppsYear1.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> foundationAppsYear2 = new TableColumn<>(year2);
-        foundationAppsYear2.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("Foundation_Apps_" + year2, "0")));
-        foundationAppsYear2.setStyle("-fx-alignment: CENTER;");
-
-        foundationApps.getColumns().addAll(foundationAppsYear1, foundationAppsYear2);
-
-        // Offers
-        TableColumn<Map<String, String>, String> foundationOffers = new TableColumn<>("Offers");
-        foundationOffers.setStyle("-fx-background-color: #FFF3CD; -fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> foundationOffersYear1 = new TableColumn<>(year1);
-        foundationOffersYear1.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("Foundation_Offers_" + year1, "0")));
-        foundationOffersYear1.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> foundationOffersYear2 = new TableColumn<>(year2);
-        foundationOffersYear2.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("Foundation_Offers_" + year2, "0")));
-        foundationOffersYear2.setStyle("-fx-alignment: CENTER;");
-
-        foundationOffers.getColumns().addAll(foundationOffersYear1, foundationOffersYear2);
-
-        // Acceptances
-        TableColumn<Map<String, String>, String> foundationAccept = new TableColumn<>("Acceptances");
-        foundationAccept.setStyle("-fx-background-color: #F8D7DA; -fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> foundationAcceptYear1 = new TableColumn<>(year1);
-        foundationAcceptYear1.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("Foundation_Accept_" + year1, "0")));
-        foundationAcceptYear1.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> foundationAcceptYear2 = new TableColumn<>(year2);
-        foundationAcceptYear2.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("Foundation_Accept_" + year2, "0")));
-        foundationAcceptYear2.setStyle("-fx-alignment: CENTER;");
-
-        foundationAccept.getColumns().addAll(foundationAcceptYear1, foundationAcceptYear2);
-
+        TableColumn<Map<String, String>, Number> foundationApps = metric("Applications", "header-apps");
+        foundationApps.getColumns().addAll(numberColumn(year1, "Foundation_Apps_" + year1),
+                numberColumn(year2, "Foundation_Apps_" + year2));
+        TableColumn<Map<String, String>, Number> foundationOffers = metric("Offers", "header-offers");
+        foundationOffers.getColumns().addAll(numberColumn(year1, "Foundation_Offers_" + year1),
+                numberColumn(year2, "Foundation_Offers_" + year2));
+        TableColumn<Map<String, String>, Number> foundationAccept = metric("Acceptances", "header-accepts");
+        foundationAccept.getColumns().addAll(numberColumn(year1, "Foundation_Accept_" + year1),
+                numberColumn(year2, "Foundation_Accept_" + year2));
+        TableColumn<Map<String, String>, Number> foundationHeader = metric("Foundation Programmes", "header-foundation");
         foundationHeader.getColumns().addAll(foundationApps, foundationOffers, foundationAccept);
 
-        // UG & PG Programmes section
-        TableColumn<Map<String, String>, String> ugpgHeader = new TableColumn<>("UG & PG Programmes");
-        ugpgHeader.setStyle("-fx-background-color: #28A745; -fx-text-fill: white; -fx-font-weight: bold; -fx-alignment: CENTER;");
-
-        // Applications
-        TableColumn<Map<String, String>, String> ugpgApps = new TableColumn<>("Applications");
-        ugpgApps.setStyle("-fx-background-color: #E8F4FD; -fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> ugpgAppsYear1 = new TableColumn<>(year1);
-        ugpgAppsYear1.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("UGPG_Apps_" + year1, "0")));
-        ugpgAppsYear1.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> ugpgAppsYear2 = new TableColumn<>(year2);
-        ugpgAppsYear2.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("UGPG_Apps_" + year2, "0")));
-        ugpgAppsYear2.setStyle("-fx-alignment: CENTER;");
-
-        ugpgApps.getColumns().addAll(ugpgAppsYear1, ugpgAppsYear2);
-
-        // Offers
-        TableColumn<Map<String, String>, String> ugpgOffers = new TableColumn<>("Offers");
-        ugpgOffers.setStyle("-fx-background-color: #FFF3CD; -fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> ugpgOffersYear1 = new TableColumn<>(year1);
-        ugpgOffersYear1.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("UGPG_Offers_" + year1, "0")));
-        ugpgOffersYear1.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> ugpgOffersYear2 = new TableColumn<>(year2);
-        ugpgOffersYear2.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("UGPG_Offers_" + year2, "0")));
-        ugpgOffersYear2.setStyle("-fx-alignment: CENTER;");
-
-        ugpgOffers.getColumns().addAll(ugpgOffersYear1, ugpgOffersYear2);
-
-        // Acceptances
-        TableColumn<Map<String, String>, String> ugpgAccept = new TableColumn<>("Acceptances");
-        ugpgAccept.setStyle("-fx-background-color: #F8D7DA; -fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> ugpgAcceptYear1 = new TableColumn<>(year1);
-        ugpgAcceptYear1.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("UGPG_Accept_" + year1, "0")));
-        ugpgAcceptYear1.setStyle("-fx-alignment: CENTER;");
-
-        TableColumn<Map<String, String>, String> ugpgAcceptYear2 = new TableColumn<>(year2);
-        ugpgAcceptYear2.setCellValueFactory(data ->
-                new SimpleStringProperty(data.getValue().getOrDefault("UGPG_Accept_" + year2, "0")));
-        ugpgAcceptYear2.setStyle("-fx-alignment: CENTER;");
-
-        ugpgAccept.getColumns().addAll(ugpgAcceptYear1, ugpgAcceptYear2);
-
+        TableColumn<Map<String, String>, Number> ugpgApps = metric("Applications", "header-apps");
+        ugpgApps.getColumns().addAll(numberColumn(year1, "UGPG_Apps_" + year1),
+                numberColumn(year2, "UGPG_Apps_" + year2));
+        TableColumn<Map<String, String>, Number> ugpgOffers = metric("Offers", "header-offers");
+        ugpgOffers.getColumns().addAll(numberColumn(year1, "UGPG_Offers_" + year1),
+                numberColumn(year2, "UGPG_Offers_" + year2));
+        TableColumn<Map<String, String>, Number> ugpgAccept = metric("Acceptances", "header-accepts");
+        ugpgAccept.getColumns().addAll(numberColumn(year1, "UGPG_Accept_" + year1),
+                numberColumn(year2, "UGPG_Accept_" + year2));
+        TableColumn<Map<String, String>, Number> ugpgHeader = metric("UG and PG Programmes", "header-ugpg");
         ugpgHeader.getColumns().addAll(ugpgApps, ugpgOffers, ugpgAccept);
 
-        // Add all columns to table
-        previewTable.getColumns().add(regionCol);
-        previewTable.getColumns().add(foundationHeader);
-        previewTable.getColumns().add(ugpgHeader);
+        previewTable.getColumns().addAll(regionCol, foundationHeader, ugpgHeader);
 
-        System.out.println(DEBUG_PREFIX + " renderAnalysisTable: Table columns created: " + previewTable.getColumns().size());
+        List<String> regions = new ArrayList<>(result.getRegionData().keySet());
+        Collections.sort(regions);
+        regions.add(TOTAL);
 
-        // Build data rows
         ObservableList<Map<String, String>> tableData = FXCollections.observableArrayList();
-
-        System.out.println(DEBUG_PREFIX + " renderAnalysisTable: Building " + regions.size() + " data rows...");
-
         for (String region : regions) {
             Map<String, String> row = new LinkedHashMap<>();
             row.put("Region", region);
-
-            if ("Total".equals(region)) {
-                // Add totals - dynamically using the year keys
+            if (TOTAL.equals(region)) {
                 row.put("Foundation_Apps_" + year1, String.valueOf(result.getTotalFoundationApps(year1)));
                 row.put("Foundation_Apps_" + year2, String.valueOf(result.getTotalFoundationApps(year2)));
                 row.put("Foundation_Offers_" + year1, String.valueOf(result.getTotalFoundationOffers(year1)));
@@ -430,9 +358,6 @@ public class RegionAnalyserController {
                 row.put("UGPG_Offers_" + year2, String.valueOf(result.getTotalUGPGOffers(year2)));
                 row.put("UGPG_Accept_" + year1, String.valueOf(result.getTotalUGPGAccept(year1)));
                 row.put("UGPG_Accept_" + year2, String.valueOf(result.getTotalUGPGAccept(year2)));
-
-                System.out.println(DEBUG_PREFIX + " renderAnalysisTable: Total row - Foundation Apps " + year1 + ": " +
-                        result.getTotalFoundationApps(year1) + ", " + year2 + ": " + result.getTotalFoundationApps(year2));
             } else {
                 RegionData regionData = result.getRegionData().get(region);
                 if (regionData != null) {
@@ -448,96 +373,126 @@ public class RegionAnalyserController {
                     row.put("UGPG_Offers_" + year2, String.valueOf(regionData.getUgpgOffers(year2)));
                     row.put("UGPG_Accept_" + year1, String.valueOf(regionData.getUgpgAccept(year1)));
                     row.put("UGPG_Accept_" + year2, String.valueOf(regionData.getUgpgAccept(year2)));
-                } else {
-                    System.err.println(DEBUG_PREFIX + " renderAnalysisTable: WARNING - No data for region: " + region);
                 }
             }
-
             tableData.add(row);
         }
 
-        previewTable.setItems(tableData);
-        rowCountLabel.setText(tableData.size() + " rows");
+        // Sorting never moves the Total row away from the bottom
+        SortedList<Map<String, String>> sorted = new SortedList<>(tableData);
+        sorted.comparatorProperty().bind(Bindings.createObjectBinding(
+                () -> pinnedBelowTotal(previewTable.getComparator()), previewTable.comparatorProperty()));
+        previewTable.setItems(sorted);
 
-        System.out.println(DEBUG_PREFIX + " renderAnalysisTable: Table populated with " + tableData.size() + " rows");
-
-        // Apply row styling for total row
-        previewTable.setRowFactory(tv -> new TableRow<Map<String, String>>() {
+        previewTable.setRowFactory(tv -> new TableRow<>() {
             @Override
             protected void updateItem(Map<String, String> item, boolean empty) {
                 super.updateItem(item, empty);
-                if (item == null || empty) {
-                    setStyle("");
-                } else if ("Total".equals(item.get("Region"))) {
-                    setStyle("-fx-font-weight: bold; -fx-background-color: #e9ecef;");
-                } else {
-                    setStyle("");
+                getStyleClass().remove("total-row");
+                if (item != null && !empty && TOTAL.equals(item.get("Region"))) {
+                    getStyleClass().add("total-row");
                 }
             }
         });
 
-        System.out.println(DEBUG_PREFIX + " renderAnalysisTable: COMPLETE");
-        System.out.println(DEBUG_PREFIX + " ========================================");
+        rowCountLabel.setText(tableData.size() + (tableData.size() == 1 ? " row" : " rows"));
     }
+
+    private static Comparator<Map<String, String>> pinnedBelowTotal(Comparator<Map<String, String>> base) {
+        if (base == null) return null;
+        return (a, b) -> {
+            boolean aTotal = TOTAL.equals(a.get("Region"));
+            boolean bTotal = TOTAL.equals(b.get("Region"));
+            if (aTotal == bTotal) return aTotal ? 0 : base.compare(a, b);
+            return aTotal ? 1 : -1;
+        };
+    }
+
+    private static TableColumn<Map<String, String>, Number> metric(String title, String styleClass) {
+        TableColumn<Map<String, String>, Number> column = new TableColumn<>(title);
+        column.getStyleClass().add(styleClass);
+        column.setSortable(false);
+        return column;
+    }
+
+    private static TableColumn<Map<String, String>, Number> numberColumn(String title, String key) {
+        TableColumn<Map<String, String>, Number> column = new TableColumn<>(title);
+        column.getStyleClass().add("num");
+        column.setCellValueFactory(data -> new SimpleIntegerProperty(parse(data.getValue().get(key))));
+        column.setComparator(Comparator.comparingDouble(Number::doubleValue));
+        return column;
+    }
+
+    private static TableColumn<Map<String, String>, String> column(String title, String key, boolean sortable,
+                                                                   String styleClass) {
+        TableColumn<Map<String, String>, String> column = new TableColumn<>(title);
+        column.getStyleClass().add(styleClass);
+        column.setCellValueFactory(data -> new SimpleStringProperty(data.getValue().getOrDefault(key, "")));
+        column.setSortable(sortable);
+        return column;
+    }
+
+    private static int parse(String value) {
+        if (value == null || value.isBlank()) return 0;
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    // ===== EXPORT =====
 
     @FXML
     private void handleExport() {
-        System.out.println(DEBUG_PREFIX + " ========================================");
-        System.out.println(DEBUG_PREFIX + " handleExport: User clicked Export");
-
-        if (analysisResult == null) {
-            System.err.println(DEBUG_PREFIX + " handleExport: ERROR - No analysis result to export!");
-            statusLabel.setText("No data to export. Generate report first.");
-            statusLabel.setStyle("-fx-text-fill: #dc3545;");
-            return;
-        }
-
-        String year1 = year1Field.getText().trim();
-        String year2 = year2Field.getText().trim();
-
-        System.out.println(DEBUG_PREFIX + " handleExport: Year1 = " + year1 + ", Year2 = " + year2);
-        System.out.println(DEBUG_PREFIX + " handleExport: Regions = " + analysisResult.getRegionData().size());
+        AnalysisResult result = analysisResult;
+        if (result == null || busy.get()) return;
 
         FileChooser fileChooser = new FileChooser();
-        fileChooser.getExtensionFilters().add(
-                new FileChooser.ExtensionFilter("Excel Files", "*.xlsx")
-        );
-        fileChooser.setInitialFileName("Region_Analysis_" + year1 + "_" + year2 + ".xlsx");
+        fileChooser.setTitle("Export to Excel");
+        fileChooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Excel Files", "*.xlsx"));
+        fileChooser.setInitialFileName("Region_Analysis_" + analysedYear1 + "_" + analysedYear2 + ".xlsx");
+        File file = fileChooser.showSaveDialog(owner());
+        if (file == null) return;
 
-        File file = fileChooser.showSaveDialog(null);
-        if (file != null) {
-            System.out.println(DEBUG_PREFIX + " handleExport: Exporting to: " + file.getAbsolutePath());
-            try {
-                statusLabel.setText("Exporting...");
-                statusLabel.setStyle("-fx-text-fill: #17a2b8;");
-                exportBtn.setDisable(true);
-
-                analyserService.exportReport(analysisResult, file, year1, year2);
-
-                statusLabel.setText("✓ Exported successfully to: " + file.getName());
-                statusLabel.setStyle("-fx-text-fill: #28a745;");
-
-                System.out.println(DEBUG_PREFIX + " handleExport: Export completed successfully!");
-
-            } catch (Exception e) {
-                System.err.println(DEBUG_PREFIX + " handleExport: ERROR - " + e.getMessage());
-                e.printStackTrace();
-                statusLabel.setText("Error exporting: " + e.getMessage());
-                statusLabel.setStyle("-fx-text-fill: #dc3545;");
-            } finally {
-                exportBtn.setDisable(false);
+        busy.set(true);
+        setStatus("Exporting " + file.getName(), "status-info");
+        Task<Void> task = new Task<>() {
+            @Override
+            protected Void call() throws Exception {
+                analyserService.exportReport(result, file, analysedYear1, analysedYear2);
+                return null;
             }
-        } else {
-            System.out.println(DEBUG_PREFIX + " handleExport: User cancelled file save dialog.");
-        }
-        System.out.println(DEBUG_PREFIX + " ========================================");
+        };
+        task.setOnSucceeded(e -> {
+            busy.set(false);
+            setStatus("Exported " + file.getName() + " for " + analysedYear1 + " and " + analysedYear2 + ".",
+                    "status-ok");
+        });
+        task.setOnFailed(e -> {
+            busy.set(false);
+            logger.error("Region export failed", task.getException());
+            Ui.showError(owner(), "Export to Excel",
+                    "The report could not be written to " + file.getName() + ". " + message(task.getException()));
+            setStatus("Export failed.", "status-error");
+        });
+        Thread thread = new Thread(task, "region-export");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @FXML
     private void handleClose() {
-        System.out.println(DEBUG_PREFIX + " handleClose: Closing RegionAnalyser window");
-        Stage stage = (Stage) mainContainer.getScene().getWindow();
-        stage.close();
-        System.out.println(DEBUG_PREFIX + " handleClose: Window closed.");
+        if (root.getScene() != null && root.getScene().getWindow() instanceof Stage stage) {
+            stage.close();
+        }
+    }
+
+    private static String message(Throwable throwable) {
+        Throwable root = throwable;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        return root.getMessage() != null ? root.getMessage() : root.toString();
     }
 }

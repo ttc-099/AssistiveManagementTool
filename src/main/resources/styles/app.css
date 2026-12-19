@@ -76,6 +76,20 @@
     -fx-text-fill: #005a9e;
     -fx-font-weight: bold;
 }
+/* Region Analyser grouped headers. A TableColumn's styleClass lands on its header node. */
+.column-header.header-foundation { -fx-background-color: #0072b2; }
+.column-header.header-ugpg { -fx-background-color: #28a745; }
+.column-header.header-foundation .label,
+.column-header.header-ugpg .label {
+    -fx-text-fill: white;
+    -fx-font-weight: bold;
+}
+.column-header.header-apps { -fx-background-color: #e8f4fd; }
+.column-header.header-offers { -fx-background-color: #fff3cd; }
+.column-header.header-accepts { -fx-background-color: #f8d7da; }
+.column-header.col-region .label {
+    -fx-font-weight: bold;
+}
 
 /* ===== Main window ===== */
 .app-title {
@@ -306,6 +320,9 @@
     -fx-background-color: white;
     -fx-border-radius: 5;
     -fx-background-radius: 5;
+}
+.dashboard-container {
+    -fx-padding: 10;
 }
 .dashboard-item-title {
     -fx-font-weight: bold;

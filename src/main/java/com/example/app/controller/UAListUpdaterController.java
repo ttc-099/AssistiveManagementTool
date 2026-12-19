@@ -2,27 +2,43 @@ package com.example.app.controller;
 
 import com.example.app.service.addTools.UALists.UAListUpdaterService;
 import com.example.app.service.addTools.UALists.UAListUpdaterService.UAUpdateResult;
+import com.example.app.util.Ui;
+import javafx.beans.binding.Bindings;
+import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
-import javafx.collections.ObservableList;
+import javafx.concurrent.Task;
 import javafx.fxml.FXML;
 import javafx.scene.control.*;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
+import javafx.stage.Window;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.File;
-import java.util.Arrays;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
+/** UA List Updater tool. Builds the UA list for one intake from the main database and an existing UA list. */
 public class UAListUpdaterController {
 
-    @FXML private VBox initialPopupContainer;
-    @FXML private Button makeNewBtn;
-    @FXML private Button updateExistingBtn;
-    @FXML private VBox mainContainer;
+    private static final Logger logger = LoggerFactory.getLogger(UAListUpdaterController.class);
+    private static final String CUSTOM = "Custom";
+    private static final List<String> DISPLAY_HEADERS = List.of(
+            "No", "Student ID", "Surname", "Given Name",
+            "NRIC / Passport No", "Nationality", "Country", "Intake", "Decision");
+
+    @FXML private VBox root;
     @FXML private Label statusLabel;
+    @FXML private Button loadMainDbBtn;
+    @FXML private Button loadUaListBtn;
     @FXML private Button generateBtn;
     @FXML private Button exportBtn;
     @FXML private Label mainDbLabel;
@@ -35,355 +51,299 @@ public class UAListUpdaterController {
     @FXML private Label totalExistingLabel;
     @FXML private Label totalOverallLabel;
 
-    // REMOVED: enableLLMCheckbox, llmProgressBar, llmStatusLabel, LocalLLMService
-
+    private final UAListUpdaterService service = new UAListUpdaterService();
+    private final BooleanProperty busy = new SimpleBooleanProperty(false);
+    private final BooleanProperty hasFiles = new SimpleBooleanProperty(false);
+    private final BooleanProperty hasResult = new SimpleBooleanProperty(false);
+    /** Set when the intake changes after a result, so a stale list cannot be exported. */
+    private final BooleanProperty stale = new SimpleBooleanProperty(false);
     private File mainDatabaseFile;
     private File existingUAListFile;
     private UAUpdateResult updateResult;
-    private final UAListUpdaterService service = new UAListUpdaterService();
-    private List<Map<String, String>> loadedUAListData = null;
-    private List<String> loadedUAListHeaders = null;
+
+    private record UAListSheet(List<String> headers, List<Map<String, String>> rows) {
+    }
 
     @FXML
     public void initialize() {
-        intakeSelector.setItems(FXCollections.observableArrayList(
-                "April 2026",
-                "July 2026",
-                "September 2026",
-                "Custom..."
-        ));
+        intakeSelector.getItems().setAll(presetIntakes());
+        intakeSelector.getItems().add(CUSTOM);
         intakeSelector.getSelectionModel().selectFirst();
 
+        customIntakeField.setPromptText("Type an intake, for example July " + (LocalDate.now().getYear() + 1));
+        customIntakeField.visibleProperty().bind(Bindings.createBooleanBinding(
+                () -> CUSTOM.equals(intakeSelector.getValue()), intakeSelector.valueProperty()));
+        customIntakeField.managedProperty().bind(customIntakeField.visibleProperty());
+
+        // The list is built only by the Generate button. Changing the intake marks the old result stale.
         intakeSelector.valueProperty().addListener((obs, oldVal, newVal) -> {
-            if ("Custom...".equals(newVal)) {
-                customIntakeField.setVisible(true);
-                customIntakeField.setManaged(true);
-            } else {
-                customIntakeField.setVisible(false);
-                customIntakeField.setManaged(false);
-                if (newVal != null) {
-                    customIntakeField.setText(newVal);
-                }
-            }
-
-            if (mainDatabaseFile != null && existingUAListFile != null && newVal != null) {
-                handleGenerate();
-            }
+            if (hasResult.get()) markStale();
         });
-
         customIntakeField.textProperty().addListener((obs, oldVal, newVal) -> {
-            if (mainDatabaseFile != null && existingUAListFile != null &&
-                    customIntakeField.isVisible() && !newVal.trim().isEmpty()) {
-                handleGenerate();
-            }
+            if (hasResult.get()) markStale();
         });
 
-        customIntakeField.setVisible(false);
-        customIntakeField.setManaged(false);
-        customIntakeField.setPromptText("e.g., July 2026");
+        loadMainDbBtn.disableProperty().bind(busy);
+        loadUaListBtn.disableProperty().bind(busy);
+        intakeSelector.disableProperty().bind(busy);
+        customIntakeField.disableProperty().bind(busy);
+        generateBtn.disableProperty().bind(Bindings.or(busy,
+                Bindings.or(hasFiles.not(), Bindings.createBooleanBinding(
+                        () -> getSelectedIntake().isEmpty(), intakeSelector.valueProperty(),
+                        customIntakeField.textProperty()))));
+        exportBtn.disableProperty().bind(Bindings.or(busy, Bindings.or(hasResult.not(), stale)));
 
-        mainContainer.setVisible(false);
-        mainContainer.setManaged(false);
-        generateBtn.setDisable(true);
-        exportBtn.setDisable(true);
+        previewTable.setPlaceholder(new Label("Load the main database and the existing UA list to begin."));
+        newAdditionsList.setPlaceholder(new Label("No new additions for this intake."));
+        clearTotals();
 
-        statusLabel.setText("Select an option to begin.");
-        statusLabel.setStyle("-fx-text-fill: #6c757d;");
+        setStatus("Load the main database and the existing UA list, then choose the intake.", "status");
     }
 
-    @FXML
-    private void handleMakeNew() {
-        showInfo("Coming Soon", "Make New functionality will be available in a future update.");
+    /** April, July and September intakes of next year, the usual admissions cycle. */
+    private static List<String> presetIntakes() {
+        int year = LocalDate.now().getYear() + 1;
+        return List.of("April " + year, "July " + year, "September " + year);
     }
 
-    @FXML
-    private void handleUpdateExisting() {
-        initialPopupContainer.setVisible(false);
-        initialPopupContainer.setManaged(false);
-        mainContainer.setVisible(true);
-        mainContainer.setManaged(true);
-        statusLabel.setText("Load the Main Database and existing UA List files.");
-        statusLabel.setStyle("-fx-text-fill: #17a2b8;");
+    private Window owner() {
+        return Ui.ownerOf(root);
     }
+
+    private void setStatus(String text, String styleClass) {
+        statusLabel.setText(text);
+        statusLabel.getStyleClass().setAll("status", styleClass);
+    }
+
+    private String getSelectedIntake() {
+        if (CUSTOM.equals(intakeSelector.getValue())) {
+            return customIntakeField.getText() == null ? "" : customIntakeField.getText().trim();
+        }
+        return intakeSelector.getValue() == null ? "" : intakeSelector.getValue();
+    }
+
+    private void markStale() {
+        stale.set(true);
+        setStatus("The intake changed. Click Generate UA List to rebuild it.", "status-warn");
+    }
+
+    private void clearTotals() {
+        totalNewLabel.setText("New 0");
+        totalExistingLabel.setText("Existing 0");
+        totalOverallLabel.setText("Total 0");
+    }
+
+    // ===== FILE LOADING =====
 
     @FXML
     private void handleLoadMainDb() {
         FileChooser fileChooser = new FileChooser();
-        fileChooser.getExtensionFilters().add(
-                new FileChooser.ExtensionFilter("Excel Files", "*.xlsx", "*.xls")
-        );
         fileChooser.setTitle("Select Main Database");
+        fileChooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Excel Files", "*.xlsx", "*.xls"));
+        File file = fileChooser.showOpenDialog(owner());
+        if (file == null) return;
 
-        File file = fileChooser.showOpenDialog(null);
-        if (file != null) {
-            mainDatabaseFile = file;
-            mainDbLabel.setText("✓ " + file.getName());
-            mainDbLabel.setStyle("-fx-text-fill: #28a745;");
-
-            if (existingUAListFile != null) {
-                handleGenerate();
-            } else {
-                statusLabel.setText("Main Database loaded. Load UA List to generate updates.");
-                statusLabel.setStyle("-fx-text-fill: #17a2b8;");
-            }
-            checkFilesLoaded();
-        }
+        mainDatabaseFile = file;
+        mainDbLabel.setText(file.getName());
+        mainDbLabel.setTooltip(new Tooltip(file.getAbsolutePath()));
+        mainDbLabel.getStyleClass().setAll("status", "status-ok");
+        filesChanged();
     }
 
     @FXML
     private void handleLoadUAList() {
         FileChooser fileChooser = new FileChooser();
-        fileChooser.getExtensionFilters().add(
-                new FileChooser.ExtensionFilter("Excel Files", "*.xlsx", "*.xls")
-        );
         fileChooser.setTitle("Select Existing UA List");
+        fileChooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Excel Files", "*.xlsx", "*.xls"));
+        File file = fileChooser.showOpenDialog(owner());
+        if (file == null) return;
 
-        File file = fileChooser.showOpenDialog(null);
-        if (file != null) {
-            existingUAListFile = file;
-            uaListLabel.setText("✓ " + file.getName());
-            uaListLabel.setStyle("-fx-text-fill: #28a745;");
+        existingUAListFile = file;
+        uaListLabel.setText(file.getName());
+        uaListLabel.setTooltip(new Tooltip(file.getAbsolutePath()));
+        uaListLabel.getStyleClass().setAll("status", "status-ok");
 
-            try {
-                loadedUAListData = service.loadExcelFile(file);
-                loadedUAListHeaders = service.getHeaders(file);
-                displayUAListPreview(loadedUAListData, loadedUAListHeaders);
-
-                if (mainDatabaseFile == null) {
-                    statusLabel.setText("UA List loaded. Load Main Database to generate updates.");
-                    statusLabel.setStyle("-fx-text-fill: #17a2b8;");
-                } else {
-                    handleGenerate();
-                }
-            } catch (Exception e) {
-                statusLabel.setText("Error loading UA List: " + e.getMessage());
-                statusLabel.setStyle("-fx-text-fill: #dc3545;");
-                System.err.println("Error loading UA List: " + e.getMessage());
-                e.printStackTrace(System.err);
+        busy.set(true);
+        setStatus("Reading " + file.getName() + ".", "status-info");
+        Task<UAListSheet> task = new Task<>() {
+            @Override
+            protected UAListSheet call() throws Exception {
+                return new UAListSheet(service.getHeaders(file), service.loadExcelFile(file));
             }
+        };
+        task.setOnSucceeded(e -> {
+            busy.set(false);
+            showTable(task.getValue().rows(), task.getValue().headers(), "No rows in the UA list.");
+            filesChanged();
+        });
+        task.setOnFailed(e -> {
+            busy.set(false);
+            logger.error("Could not read the UA list {}", file.getName(), task.getException());
+            setStatus("The UA list could not be read. " + message(task.getException()), "status-error");
+        });
+        Thread thread = new Thread(task, "ua-list-read");
+        thread.setDaemon(true);
+        thread.start();
+    }
 
-            checkFilesLoaded();
+    private void filesChanged() {
+        boolean both = mainDatabaseFile != null && existingUAListFile != null;
+        hasFiles.set(both);
+        if (both) {
+            setStatus("Choose the intake, then click Generate UA List.", "status-info");
+        } else if (mainDatabaseFile != null) {
+            setStatus("Main database loaded. Load the existing UA list.", "status-info");
+        } else {
+            setStatus("UA list loaded. Load the main database.", "status-info");
         }
     }
 
-    private void checkFilesLoaded() {
-        if (mainDatabaseFile != null && existingUAListFile != null) {
-            generateBtn.setDisable(false);
-        }
-    }
+    // ===== GENERATE =====
 
     @FXML
     private void handleGenerate() {
-        if (mainDatabaseFile == null || existingUAListFile == null) {
-            if (existingUAListFile != null && loadedUAListData != null) {
-                displayUAListPreview(loadedUAListData, loadedUAListHeaders);
-                statusLabel.setText("Load Main Database to generate updates.");
-                statusLabel.setStyle("-fx-text-fill: #17a2b8;");
-            }
-            return;
-        }
-
+        if (mainDatabaseFile == null || existingUAListFile == null || busy.get()) return;
         String intake = getSelectedIntake();
-        if (intake == null || intake.isEmpty()) {
-            statusLabel.setText("Please select or enter an intake.");
-            statusLabel.setStyle("-fx-text-fill: #dc3545;");
+        if (intake.isEmpty()) {
+            setStatus("Choose or type an intake first.", "status-error");
             return;
         }
 
-        try {
-            statusLabel.setText("Generating UA List for " + intake + "...");
-            statusLabel.setStyle("-fx-text-fill: #17a2b8;");
-            generateBtn.setDisable(true);
-            exportBtn.setDisable(true);
+        File main = mainDatabaseFile;
+        File existing = existingUAListFile;
+        busy.set(true);
+        hasResult.set(false);
+        stale.set(false);
+        setStatus("Building the UA list for " + intake + ".", "status-info");
 
-            updateResult = service.processFiles(mainDatabaseFile, existingUAListFile, intake);
-
-            displayPreview(updateResult);
-            displayNewAdditions(updateResult);
-
-            totalNewLabel.setText("New: " + updateResult.getTotalNew());
-            totalExistingLabel.setText("Existing: " + updateResult.getTotalExisting());
-            totalOverallLabel.setText("Total: " + updateResult.getAllUAStudents().size());
-
-            if (updateResult.getTotalNew() == 0) {
-                statusLabel.setText("✓ No new students found for " + intake + ". UA List is up to date.");
-                statusLabel.setStyle("-fx-text-fill: #28a745;");
-            } else {
-                statusLabel.setText("✓ Found " + updateResult.getTotalNew() + " new student(s). Ready for export.");
-                statusLabel.setStyle("-fx-text-fill: #28a745;");
+        Task<UAUpdateResult> task = new Task<>() {
+            @Override
+            protected UAUpdateResult call() throws Exception {
+                return service.processFiles(main, existing, intake);
             }
-
-            exportBtn.setDisable(false);
-            generateBtn.setDisable(false);
-
-        } catch (Exception e) {
-            statusLabel.setText("Error: " + e.getMessage());
-            statusLabel.setStyle("-fx-text-fill: #dc3545;");
-            System.err.println("Error during generation: " + e.getMessage());
-            e.printStackTrace(System.err);
-
-            if (loadedUAListData != null) {
-                displayUAListPreview(loadedUAListData, loadedUAListHeaders);
-            }
-            generateBtn.setDisable(false);
-        }
+        };
+        task.setOnSucceeded(e -> {
+            updateResult = task.getValue();
+            showResult(updateResult);
+            hasResult.set(true);
+            busy.set(false);
+            int fresh = updateResult.getTotalNew();
+            setStatus(fresh == 0
+                    ? "No new students for " + intake + ". The UA list is up to date."
+                    : "Found " + fresh + (fresh == 1 ? " new student" : " new students") + " for " + intake
+                            + ". Ready to export.", "status-ok");
+        });
+        task.setOnFailed(e -> {
+            busy.set(false);
+            logger.error("UA list generation failed", task.getException());
+            setStatus("The UA list could not be built. " + message(task.getException()), "status-error");
+        });
+        Thread thread = new Thread(task, "ua-list-generate");
+        thread.setDaemon(true);
+        thread.start();
     }
+
+    private void showResult(UAUpdateResult result) {
+        List<Map<String, String>> rows = result.getAllUAStudents();
+        if (rows == null || rows.isEmpty()) {
+            previewTable.getItems().clear();
+            previewTable.getColumns().clear();
+            previewTable.setPlaceholder(new Label("No UA students found for this intake."));
+        } else {
+            showTable(rows, result.getHeaders(), null);
+        }
+
+        newAdditionsList.getItems().setAll(result.getNewAdditions());
+        totalNewLabel.setText("New " + result.getTotalNew());
+        totalExistingLabel.setText("Existing " + result.getTotalExisting());
+        totalOverallLabel.setText("Total " + rows.size());
+    }
+
+    /** Shows the known columns when they exist, otherwise every column the file carries. */
+    private void showTable(List<Map<String, String>> rows, List<String> headers, String emptyMessage) {
+        previewTable.getItems().clear();
+        previewTable.getColumns().clear();
+        if (rows == null || rows.isEmpty()) {
+            if (emptyMessage != null) {
+                previewTable.setPlaceholder(new Label(emptyMessage));
+            }
+            return;
+        }
+
+        Set<String> available = new LinkedHashSet<>(headers == null ? List.of() : headers);
+        List<String> shown = new ArrayList<>();
+        for (String header : DISPLAY_HEADERS) {
+            if (available.remove(header)) {
+                shown.add(header);
+            }
+        }
+        shown.addAll(available);
+
+        for (String header : shown) {
+            TableColumn<Map<String, String>, String> column = new TableColumn<>(header);
+            column.setCellValueFactory(cellData -> new SimpleStringProperty(
+                    cellData.getValue().getOrDefault(header, "")));
+            column.setPrefWidth(Math.max(100, Math.min(260, header.length() * 8 + 40)));
+            previewTable.getColumns().add(column);
+        }
+        previewTable.setPlaceholder(new Label("No rows to show."));
+        previewTable.setItems(FXCollections.observableArrayList(rows));
+    }
+
+    // ===== EXPORT =====
 
     @FXML
     private void handleExport() {
-        if (updateResult == null) {
-            statusLabel.setText("No data to export. Generate UA List first.");
-            statusLabel.setStyle("-fx-text-fill: #dc3545;");
-            return;
-        }
+        UAUpdateResult result = updateResult;
+        if (result == null || busy.get() || stale.get()) return;
 
         FileChooser fileChooser = new FileChooser();
-        fileChooser.getExtensionFilters().add(
-                new FileChooser.ExtensionFilter("Excel Files", "*.xlsx")
-        );
-        String intakeForFileName = updateResult.getIntake().replace(" ", "_").replace("/", "-");
-        fileChooser.setInitialFileName("UA_List_" + intakeForFileName + ".xlsx");
+        fileChooser.setTitle("Export UA List");
+        fileChooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Excel Files", "*.xlsx"));
+        fileChooser.setInitialFileName("UA_List_" + windowsSafe(result.getIntake()) + ".xlsx");
+        File file = fileChooser.showSaveDialog(owner());
+        if (file == null) return;
 
-        File file = fileChooser.showSaveDialog(null);
-        if (file != null) {
-            try {
-                statusLabel.setText("Exporting...");
-                statusLabel.setStyle("-fx-text-fill: #17a2b8;");
-                exportBtn.setDisable(true);
-
-                service.exportUAList(updateResult, file);
-
-                statusLabel.setText("✓ Exported successfully to: " + file.getName());
-                statusLabel.setStyle("-fx-text-fill: #28a745;");
-
-            } catch (Exception e) {
-                statusLabel.setText("Error exporting: " + e.getMessage());
-                statusLabel.setStyle("-fx-text-fill: #dc3545;");
-                System.err.println("Error exporting: " + e.getMessage());
-                e.printStackTrace(System.err);
-            } finally {
-                exportBtn.setDisable(false);
+        busy.set(true);
+        setStatus("Exporting " + file.getName() + ".", "status-info");
+        Task<Void> task = new Task<>() {
+            @Override
+            protected Void call() throws Exception {
+                service.exportUAList(result, file);
+                return null;
             }
-        }
+        };
+        task.setOnSucceeded(e -> {
+            busy.set(false);
+            setStatus("Exported " + file.getName() + ".", "status-ok");
+        });
+        task.setOnFailed(e -> {
+            busy.set(false);
+            logger.error("UA list export failed", task.getException());
+            setStatus("The file could not be written. " + message(task.getException()), "status-error");
+        });
+        Thread thread = new Thread(task, "ua-list-export");
+        thread.setDaemon(true);
+        thread.start();
     }
 
-    private String getSelectedIntake() {
-        String selected = intakeSelector.getValue();
-        if ("Custom...".equals(selected)) {
-            return customIntakeField.getText().trim();
-        }
-        return selected;
-    }
-
-    private void displayUAListPreview(List<Map<String, String>> data, List<String> headers) {
-        previewTable.getItems().clear();
-        previewTable.getColumns().clear();
-
-        if (data == null || data.isEmpty()) {
-            previewTable.setPlaceholder(new Label("No data found in UA List."));
-            return;
-        }
-
-        List<String> displayHeaders = Arrays.asList(
-                "No", "Student ID", "Surname", "Given Name",
-                "NRIC / Passport No", "Nationality", "Country", "Intake", "Decision"
-        );
-
-        boolean hasColumns = false;
-        for (String header : displayHeaders) {
-            if (headers != null && headers.contains(header)) {
-                TableColumn<Map<String, String>, String> column = new TableColumn<>(header);
-                column.setCellValueFactory(cellData ->
-                        new SimpleStringProperty(cellData.getValue().getOrDefault(header, ""))
-                );
-                column.setPrefWidth(120);
-                previewTable.getColumns().add(column);
-                hasColumns = true;
-            }
-        }
-
-        if (!hasColumns && headers != null) {
-            for (String header : headers) {
-                TableColumn<Map<String, String>, String> column = new TableColumn<>(header);
-                column.setCellValueFactory(cellData ->
-                        new SimpleStringProperty(cellData.getValue().getOrDefault(header, ""))
-                );
-                column.setPrefWidth(120);
-                previewTable.getColumns().add(column);
-            }
-        }
-
-        ObservableList<Map<String, String>> observableData = FXCollections.observableArrayList();
-        observableData.addAll(data);
-        previewTable.setItems(observableData);
-    }
-
-    private void displayPreview(UAUpdateResult result) {
-        List<Map<String, String>> data = result.getAllUAStudents();
-
-        if (data == null || data.isEmpty()) {
-            if (loadedUAListData != null && !loadedUAListData.isEmpty()) {
-                displayUAListPreview(loadedUAListData, loadedUAListHeaders);
-                statusLabel.setText("No UA students found for this intake. Showing existing UA List.");
-                statusLabel.setStyle("-fx-text-fill: #ffc107;");
-                return;
-            } else {
-                previewTable.getItems().clear();
-                previewTable.getColumns().clear();
-                previewTable.setPlaceholder(new Label("No UA students found for this intake."));
-                return;
-            }
-        }
-
-        previewTable.getItems().clear();
-        previewTable.getColumns().clear();
-
-        List<String> headers = result.getHeaders();
-
-        List<String> displayHeaders = Arrays.asList(
-                "No", "Student ID", "Surname", "Given Name",
-                "NRIC / Passport No", "Nationality", "Country", "Intake", "Decision"
-        );
-
-        for (String header : displayHeaders) {
-            if (headers.contains(header)) {
-                TableColumn<Map<String, String>, String> column = new TableColumn<>(header);
-                column.setCellValueFactory(cellData ->
-                        new SimpleStringProperty(cellData.getValue().getOrDefault(header, ""))
-                );
-                column.setPrefWidth(120);
-                previewTable.getColumns().add(column);
-            }
-        }
-
-        ObservableList<Map<String, String>> observableData = FXCollections.observableArrayList();
-        observableData.addAll(data);
-        previewTable.setItems(observableData);
-        previewTable.refresh();
-    }
-
-    private void displayNewAdditions(UAUpdateResult result) {
-        newAdditionsList.getItems().clear();
-
-        List<String> additions = result.getNewAdditions();
-        if (additions.isEmpty()) {
-            newAdditionsList.getItems().add("✅ No new additions found. UA List is up to date!");
-        } else {
-            newAdditionsList.getItems().addAll(additions);
-        }
+    /** Windows rejects these characters in file names. */
+    private static String windowsSafe(String text) {
+        return (text == null ? "intake" : text).trim().replaceAll("[\\\\/:*?\"<>|]", "-");
     }
 
     @FXML
     private void handleClose() {
-        Stage stage = (Stage) initialPopupContainer.getScene().getWindow();
-        stage.close();
+        if (root.getScene() != null && root.getScene().getWindow() instanceof Stage stage) {
+            stage.close();
+        }
     }
 
-    private void showInfo(String title, String content) {
-        Alert alert = new Alert(Alert.AlertType.INFORMATION);
-        alert.setTitle(title);
-        alert.setHeaderText(null);
-        alert.setContentText(content);
-        alert.showAndWait();
+    private static String message(Throwable throwable) {
+        Throwable root = throwable;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        return root.getMessage() != null ? root.getMessage() : root.toString();
     }
 }

@@ -10,6 +10,7 @@ import javafx.scene.chart.PieChart;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.image.WritableImage;
+import javafx.scene.layout.Region;
 import javafx.scene.paint.Color;
 import org.apache.poi.sl.usermodel.PictureData;
 import org.apache.poi.xslf.usermodel.*;
@@ -303,6 +304,11 @@ public class DashboardExportService {
             final Exception[] errorHolder = new Exception[1];
 
             Platform.runLater(() -> {
+                Region region = (Region) node;
+                double oldPrefWidth = region.getPrefWidth();
+                double oldPrefHeight = region.getPrefHeight();
+                double oldMinWidth = region.getMinWidth();
+                double oldMinHeight = region.getMinHeight();
                 try {
                     double width = 800;
                     double height = 400;
@@ -337,6 +343,9 @@ public class DashboardExportService {
                 } catch (Exception e) {
                     errorHolder[0] = e;
                 } finally {
+                    // Leave the live dashboard card at the size it had before the capture
+                    region.setMinSize(oldMinWidth, oldMinHeight);
+                    region.setPrefSize(oldPrefWidth, oldPrefHeight);
                     latch.countDown();
                 }
             });

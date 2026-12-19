@@ -184,7 +184,7 @@ public class DatabaseSetupService {
         System.out.println(DEBUG_PREFIX + " ✅ Imported " + totalRows + " total rows across " + sheets.size() + " sheets");
     }
 
-    private String sanitizeTableName(String name) {
+    public static String sanitizeTableName(String name) {
         String sanitized = name.trim()
                 .replaceAll("[^a-zA-Z0-9_]", "_")
                 .replaceAll("_+", "_");
@@ -197,7 +197,7 @@ public class DatabaseSetupService {
         return sanitized;
     }
 
-    private String sanitizeColumnName(String name) {
+    public static String sanitizeColumnName(String name) {
         String sanitized = name.trim()
                 .replaceAll("[^a-zA-Z0-9_]", "_")
                 .replaceAll("_+", "_");

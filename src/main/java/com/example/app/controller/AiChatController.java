@@ -380,6 +380,19 @@ public class AiChatController implements Initializable {
         }
     }
 
+    /** Called after a file was opened. The SQLite import reports its own status. */
+    public void notifyFileLoaded(String fileName) {
+        Platform.runLater(() -> {
+            updateModelStatus();
+            populateColumns();
+        });
+    }
+
+    /** Refreshes the column picker after the table shows a new or reloaded sheet. */
+    public void onTableDataChanged() {
+        Platform.runLater(this::populateColumns);
+    }
+
     public void notifyFileLoaded(String fileName, List<Map<String, String>> dataRows) {
         if (dataRows != null && !dataRows.isEmpty()) {
             qwenService.ingestDatasetSnapshot(fileName, dataRows);

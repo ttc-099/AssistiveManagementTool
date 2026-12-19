@@ -1,69 +1,62 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
+<?import javafx.geometry.Insets?>
 <?import javafx.scene.control.*?>
 <?import javafx.scene.layout.*?>
 <?import org.controlsfx.control.CheckComboBox?>
-<?import javafx.geometry.Insets?>
 
-<VBox fx:id="dataViewRoot" xmlns="http://javafx.com/javafx"
-      xmlns:fx="http://javafx.com/fxml"
+<VBox fx:id="dataViewRoot" xmlns="http://javafx.com/javafx/17"
+      xmlns:fx="http://javafx.com/fxml/1"
       fx:controller="com.example.app.controller.DataController"
       spacing="10">
     <padding>
         <Insets top="10" right="10" bottom="10" left="10"/>
     </padding>
 
-    <!-- ===== SHEET SELECTOR ROW ===== -->
-    <HBox spacing="15" alignment="CENTER_LEFT">
-        <Label text="📄 Sheet:" style="-fx-font-weight: bold;"/>
-        <ComboBox fx:id="sheetSelector" onAction="#handleSheetChange"
-                  promptText="Select Sheet" prefWidth="180"
-                  style="-fx-background-color: white; -fx-border-color: #ced4da; -fx-border-radius: 4;"/>
+    <!-- Sheet and counts -->
+    <HBox spacing="12" alignment="CENTER_LEFT">
+        <Label text="Sheet" styleClass="field-label"/>
+        <ComboBox fx:id="sheetSelector" promptText="Select Sheet" prefWidth="180"/>
         <Separator orientation="VERTICAL" prefHeight="25"/>
-        <Label text="📊 Rows:" style="-fx-font-weight: bold;"/>
-        <Label fx:id="rowCountLabel" text="0" style="-fx-text-fill: #28a745;"/>
-        <Label text="Columns:" style="-fx-font-weight: bold;"/>
-        <Label fx:id="colCountLabel" text="0" style="-fx-text-fill: #007bff;"/>
+        <Label fx:id="rowCountLabel" text="0 rows" styleClass="status-ok"/>
+        <Label fx:id="colCountLabel" text="0 columns" styleClass="status-info"/>
         <Region HBox.hgrow="ALWAYS"/>
-        <Button text="🔄 Refresh" onAction="#handleRefreshData"
-                style="-fx-base: #6c757d; -fx-text-fill: white;"/>
+        <Button fx:id="refreshBtn" text="Refresh" onAction="#handleRefreshData" styleClass="btn,btn-secondary"/>
     </HBox>
 
     <Separator/>
 
-    <!-- ===== FILTER ROW ===== -->
+    <!-- Filters -->
     <HBox spacing="10" alignment="CENTER_LEFT">
-        <Label text="Columns:" style="-fx-font-weight: bold;"/>
-        <CheckComboBox fx:id="columnSelector" prefWidth="200"/>
+        <Label text="Columns" styleClass="field-label"/>
+        <CheckComboBox fx:id="columnSelector" prefWidth="220"/>
 
-        <CheckBox fx:id="selectAllColumnsCheckBox" text="Select All" selected="true"
-                  style="-fx-font-weight: bold; -fx-text-fill: #0078d4;"/>
+        <CheckBox fx:id="selectAllColumnsCheckBox" text="Select All" selected="true"/>
 
         <Separator orientation="VERTICAL" prefHeight="20"/>
 
-        <Label text="Start:" style="-fx-font-weight: bold;"/>
-        <DatePicker fx:id="startDatePicker" prefWidth="120"/>
-        <Label text="End:" style="-fx-font-weight: bold;"/>
-        <DatePicker fx:id="endDatePicker" prefWidth="120"/>
+        <Label text="Start" styleClass="field-label"/>
+        <DatePicker fx:id="startDatePicker" prefWidth="140"/>
+        <Label text="End" styleClass="field-label"/>
+        <DatePicker fx:id="endDatePicker" prefWidth="140"/>
     </HBox>
 
-    <!-- ===== SEARCH ROW ===== -->
+    <!-- Search -->
     <HBox spacing="10" alignment="CENTER_LEFT">
-        <Label text="🔍 Search:" style="-fx-font-weight: bold;"/>
-        <TextField fx:id="searchField" promptText="Type to filter..." HBox.hgrow="ALWAYS"/>
+        <Label text="Search" styleClass="field-label"/>
+        <TextField fx:id="searchField" promptText="Type to filter every column" HBox.hgrow="ALWAYS"/>
     </HBox>
 
-    <!-- ===== DATA TABLE ===== -->
-    <ScrollPane VBox.vgrow="ALWAYS" fitToWidth="true" fitToHeight="true">
-        <TableView fx:id="dataTable" style="-fx-selection-bar: #cfe2f3; -fx-selection-bar-non-focused: #e8f0f7;"/>
-    </ScrollPane>
+    <!-- Data table -->
+    <TableView fx:id="dataTable" VBox.vgrow="ALWAYS"/>
 
-    <!-- ===== STATUS BAR ===== -->
+    <!-- Status bar -->
     <HBox spacing="15" alignment="CENTER_LEFT">
-        <Label fx:id="sheetStatusLabel" text="Sheet: None" style="-fx-text-fill: #6c757d; -fx-font-size: 11px;"/>
-        <Label fx:id="rowStatusLabel" text="Rows: 0" style="-fx-text-fill: #6c757d; -fx-font-size: 11px;"/>
-        <Label fx:id="colStatusLabel" text="Columns: 0" style="-fx-text-fill: #6c757d; -fx-font-size: 11px;"/>
+        <Label fx:id="sheetStatusLabel" text="Sheet none" styleClass="status-small"/>
+        <Label fx:id="rowStatusLabel" text="0 rows" styleClass="status-small"/>
+        <Label fx:id="colStatusLabel" text="0 columns" styleClass="status-small"/>
         <Region HBox.hgrow="ALWAYS"/>
-        <Label fx:id="saveStatusLabel" text="" style="-fx-text-fill: #28a745; -fx-font-size: 11px; -fx-font-weight: bold;"/>
+        <Label fx:id="statusLabel" text="" styleClass="status-small"/>
+        <Label fx:id="saveStatusLabel" text="" styleClass="status-small"/>
     </HBox>
 </VBox>

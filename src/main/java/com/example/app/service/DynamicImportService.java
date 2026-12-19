@@ -97,12 +97,23 @@ public class DynamicImportService {
             }
 
             if (multiModel.isEmpty()) {
-                System.out.println("⚠️ No target sheets found in the Excel file.");
-                System.out.println("   Expected sheets: " + TARGET_SHEETS);
-                System.out.println("   Available sheets: " + getAvailableSheetNames(workbook));
+                // Same rule as the database import: a workbook without the target
+                // sheets shows every visible sheet that has rows
+                for (int i = 0; i < workbook.getNumberOfSheets(); i++) {
+                    if (workbook.isSheetHidden(i) || workbook.isSheetVeryHidden(i)) continue;
+                    String name = workbook.getSheetName(i);
+                    SheetData sheetData = processSheet(workbook.getSheetAt(i), name);
+                    if (!sheetData.rows.isEmpty()) {
+                        multiModel.addSheet(name, sheetData.headers, sheetData.rows);
+                    }
+                }
+            }
+
+            if (multiModel.isEmpty()) {
+                System.out.println("⚠️ No sheets with data rows found in the Excel file.");
                 List<Map<String, String>> errorRows = new ArrayList<>();
                 Map<String, String> msgRow = new HashMap<>();
-                msgRow.put("Message", "No 'FY data' or 'UGPG data' sheets found. Please check the file.");
+                msgRow.put("Message", "This workbook has no sheet with data rows.");
                 errorRows.add(msgRow);
                 multiModel.addSheet("Error", Arrays.asList("Message"), errorRows);
                 multiModel.setActiveSheet("Error");

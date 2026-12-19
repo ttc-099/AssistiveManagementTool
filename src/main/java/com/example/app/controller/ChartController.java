@@ -1,5 +1,6 @@
 package com.example.app.controller;
 
+import com.example.app.db.DatabaseManager;
 import com.example.app.model.MultiSheetModel;
 import com.example.app.service.chartDashboard.PivotDataService;
 import com.example.app.service.preset.PresetService;
@@ -86,6 +87,20 @@ public class ChartController {
 
     public void setDashboardController(DashboardController dashboardController) {
         this.dashboardController = dashboardController;
+    }
+
+    /** Refreshes the column pickers after the table shows a new or reloaded sheet. */
+    public void onTableDataChanged() {
+        if (dataController == null) return;
+        updateComboboxes(new ArrayList<>(dataController.getCurrentHeaders()));
+        // The database may have been created after this controller was wired
+        if (presetService == null && dataController.getDatabaseManager() != null) {
+            presetService = new PresetService(dataController.getDatabaseManager());
+        }
+    }
+
+    public DatabaseManager getDatabaseManager() {
+        return dataController != null ? dataController.getDatabaseManager() : null;
     }
 
     public void updateComboboxes(List<String> headers) {

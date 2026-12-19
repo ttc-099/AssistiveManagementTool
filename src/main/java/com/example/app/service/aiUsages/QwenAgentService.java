@@ -1,6 +1,8 @@
 package com.example.app.service.aiUsages;
 
 import com.example.app.db.DatabaseSetupService;
+import com.example.app.model.MultiSheetModel;
+import com.example.app.service.DynamicImportService;
 import de.kherud.llama.InferenceParameters;
 import de.kherud.llama.LlamaModel;
 import de.kherud.llama.LlamaOutput;
@@ -1705,32 +1707,57 @@ public class QwenAgentService {
 
     // ===== INGEST EXCEL TO DATABASE =====
     public CompletableFuture<Void> ingestExcelToDatabase(File excelFile) {
+        return ingestToDatabase(excelFile, () -> new ExcelWorkbookService().parseExcelFile(excelFile));
+    }
+
+    // ===== INGEST CSV TO DATABASE =====
+    // Uses the same parser as the Table tab, so column names match what the user sees.
+    public CompletableFuture<Void> ingestCsvToDatabase(File csvFile) {
+        return ingestToDatabase(csvFile, () -> {
+            MultiSheetModel model = new DynamicImportService().importFile(csvFile);
+            List<SheetDataWrapper> sheets = new ArrayList<>();
+            for (String sheetName : model.getSheetNames()) {
+                MultiSheetModel.SheetData sheet = model.getSheet(sheetName);
+                sheets.add(new SheetDataWrapper(sheetName, sheet.getHeaders(), sheet.getRows()));
+            }
+            return sheets;
+        });
+    }
+
+    @FunctionalInterface
+    private interface SheetReader {
+        List<SheetDataWrapper> read() throws Exception;
+    }
+
+    private CompletableFuture<Void> ingestToDatabase(File sourceFile, SheetReader reader) {
         return CompletableFuture.runAsync(() -> {
             try {
-                System.out.println("📊 Importing Excel to SQLite: " + excelFile.getName());
-                ExcelWorkbookService excelService = new ExcelWorkbookService();
+                System.out.println("📊 Importing to SQLite: " + sourceFile.getName());
                 DatabaseSetupService dbSetup = new DatabaseSetupService(dbManager);
 
-                List<SheetDataWrapper> sheets = excelService.parseExcelFile(excelFile);
+                List<SheetDataWrapper> sheets = reader.read();
                 dbSetup.dropAllTables();
                 dbSetup.createTables(sheets);
 
+                // Counts describe the tables that exist now, not sheets of an earlier file
+                sheetRowCounts.clear();
                 for (SheetDataWrapper sheet : sheets) {
                     dbSetup.importSheet(sheet);
                     sheetRowCounts.put(sheet.getSheetName(), sheet.getRowCount());
                 }
 
-                this.trackedFileName = excelFile.getName();
+                this.trackedFileName = sourceFile.getName();
                 this.totalSheets = sheets.size();
                 saveDatabaseInfo();
                 buildCachedPrompts();
 
-                System.out.println("✅ Excel imported: " + sheets.size() + " sheets, " +
+                System.out.println("✅ Imported: " + sheets.size() + " sheets, " +
                         sheetRowCounts.values().stream().mapToInt(Integer::intValue).sum() + " rows");
 
             } catch (Exception e) {
-                System.err.println("❌ Failed to import Excel: " + e.getMessage());
+                System.err.println("❌ Failed to import " + sourceFile.getName() + ": " + e.getMessage());
                 e.printStackTrace();
+                throw new java.util.concurrent.CompletionException(e);
             }
         });
     }

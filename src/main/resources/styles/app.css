@@ -1,0 +1,289 @@
+/*
+ * Shared stylesheet for the main window and every tool window.
+ * Loaded once per scene by com.example.app.util.Ui.
+ */
+
+.root {
+    -fx-focus-color: #1f6feb;
+    -fx-faint-focus-color: #1f6feb22;
+    CHART_COLOR_1: #003366;
+    CHART_COLOR_2: #e8590c;
+    CHART_COLOR_3: #1e7145;
+    CHART_COLOR_4: #b02a37;
+    CHART_COLOR_5: #6a3d9a;
+    CHART_COLOR_6: #2a7ab5;
+    CHART_COLOR_7: #b8860b;
+    CHART_COLOR_8: #6c757d;
+}
+
+/* ===== Focus outlines ===== */
+.text-field:focused,
+.text-area:focused,
+.combo-box:focused,
+.date-picker:focused,
+.check-box:focused,
+.check-combo-box:focused,
+.check-list-view:focused,
+.list-view:focused,
+.table-view:focused {
+    -fx-border-color: #1f6feb;
+    -fx-border-width: 1;
+}
+
+/* ===== Buttons ===== */
+.btn {
+    -fx-text-fill: white;
+    -fx-font-weight: bold;
+    -fx-background-radius: 4;
+    -fx-cursor: hand;
+}
+.btn-primary { -fx-base: #003366; }
+.btn-add { -fx-base: #0b5ed2; }
+.btn-success { -fx-base: #1e7145; }
+.btn-danger { -fx-base: #b02a37; }
+.btn-secondary { -fx-base: #6c757d; }
+.btn:disabled { -fx-cursor: default; }
+
+/* ===== Tables and lists ===== */
+.table-view {
+    -fx-control-inner-background-alt: #f9f9f9;
+    -fx-selection-bar: #cfe2f3;
+    -fx-selection-bar-non-focused: #e8f0f7;
+}
+.table-view .column-header .label {
+    -fx-font-weight: bold;
+}
+.table-row-cell.group-header-row {
+    -fx-background: #e9ecef;
+    -fx-font-weight: bold;
+    -fx-font-size: 13px;
+}
+.table-row-cell.total-row {
+    -fx-background: #e9ecef;
+    -fx-font-weight: bold;
+}
+.num {
+    -fx-alignment: CENTER-RIGHT;
+}
+.centered {
+    -fx-alignment: CENTER;
+}
+.filtered-header {
+    -fx-text-fill: #005a9e;
+    -fx-font-weight: bold;
+}
+
+/* ===== Main window ===== */
+.app-title {
+    -fx-font-size: 20px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #003366;
+}
+.tab-title {
+    -fx-font-size: 18px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #003366;
+}
+.path-label {
+    -fx-text-fill: #6c757d;
+}
+.footer-bar {
+    -fx-padding: 5 0 0 0;
+}
+.plain-scroll {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+}
+.table-cell:modified {
+    -fx-background-color: #fff9c4;
+}
+.table-cell:modified:selected {
+    -fx-background-color: -fx-table-cell-border-color, -fx-background;
+}
+.footer-label {
+    -fx-text-fill: #6c757d;
+    -fx-font-size: 11px;
+}
+.field-label {
+    -fx-font-weight: bold;
+    -fx-text-fill: #343a40;
+    -fx-font-size: 12px;
+}
+.section-title {
+    -fx-font-size: 14px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #003366;
+}
+.tool-card {
+    -fx-background-color: white;
+    -fx-border-color: #dee2e6;
+    -fx-border-radius: 8;
+    -fx-background-radius: 8;
+    -fx-padding: 15 20 15 20;
+}
+.tool-card-name {
+    -fx-font-size: 16px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #212529;
+}
+.tool-card-desc {
+    -fx-font-size: 12px;
+    -fx-text-fill: #5a6268;
+}
+
+/* ===== Status text ===== */
+.status {
+    -fx-font-size: 12px;
+    -fx-text-fill: #5a6268;
+}
+.status-info { -fx-text-fill: #0b6b85; }
+.status-ok { -fx-text-fill: #1b6b3a; }
+.status-error { -fx-text-fill: #b02a37; }
+.status-warn { -fx-text-fill: #7a5900; }
+.status-small {
+    -fx-font-size: 11px;
+    -fx-text-fill: #5a6268;
+}
+
+/* ===== Tool windows ===== */
+.tool-root {
+    -fx-background-color: #f0f4f8;
+    -fx-padding: 15;
+}
+.tool-title {
+    -fx-font-size: 20px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #003366;
+}
+.tool-subtitle {
+    -fx-font-size: 12px;
+    -fx-text-fill: #5a6268;
+}
+.card {
+    -fx-background-color: white;
+    -fx-padding: 15;
+    -fx-border-color: #dee2e6;
+    -fx-border-radius: 5;
+    -fx-background-radius: 5;
+}
+.card-title {
+    -fx-font-weight: bold;
+    -fx-font-size: 14px;
+    -fx-text-fill: #003366;
+}
+.step-title {
+    -fx-font-weight: bold;
+    -fx-font-size: 12px;
+    -fx-text-fill: #003366;
+}
+.note {
+    -fx-text-fill: #7a5900;
+    -fx-font-size: 11px;
+    -fx-background-color: #fff3cd;
+    -fx-padding: 4 8 4 8;
+    -fx-border-radius: 3;
+    -fx-background-radius: 3;
+}
+.note-box {
+    -fx-background-color: #e9ecef;
+    -fx-padding: 8;
+    -fx-border-radius: 4;
+    -fx-background-radius: 4;
+}
+.swatch {
+    -fx-min-width: 12;
+    -fx-min-height: 12;
+    -fx-max-width: 12;
+    -fx-max-height: 12;
+    -fx-background-radius: 2;
+    -fx-border-color: #adb5bd;
+}
+.swatch-foundation { -fx-background-color: #0072b2; }
+.swatch-ugpg { -fx-background-color: #28a745; }
+.swatch-total { -fx-background-color: #e9ecef; }
+
+/* ===== Charts ===== */
+.chart-placeholder {
+    -fx-text-fill: #6c757d;
+    -fx-font-style: italic;
+}
+
+/* ===== AI chat ===== */
+.chat-scroll {
+    -fx-background-color: #f8f9fa;
+    -fx-border-color: #dee2e6;
+    -fx-border-radius: 8;
+}
+.chat-message {
+    -fx-background-color: white;
+    -fx-background-radius: 15 15 15 5;
+    -fx-border-color: #dee2e6;
+    -fx-border-radius: 15;
+    -fx-padding: 12;
+    -fx-font-size: 13px;
+    -fx-line-spacing: 2px;
+    -fx-text-fill: #212529;
+    -fx-prompt-text-fill: #212529;
+}
+.chat-message .scroll-pane,
+.chat-message .scroll-pane > .viewport,
+.chat-message .content {
+    -fx-background-color: transparent;
+}
+.chat-message-user {
+    -fx-background-color: #1976d2;
+    -fx-background-radius: 15 15 5 15;
+    -fx-border-color: #1976d2;
+    -fx-text-fill: white;
+}
+.chat-meta {
+    -fx-font-size: 11px;
+    -fx-text-fill: #6c757d;
+}
+.chat-meta-user {
+    -fx-font-size: 11px;
+    -fx-text-fill: #dbe7f5;
+}
+.chat-system {
+    -fx-background-radius: 15;
+    -fx-padding: 6 15 6 15;
+    -fx-text-fill: white;
+    -fx-font-size: 11px;
+}
+.chat-system-info { -fx-background-color: #0b6b85; }
+.chat-system-ok { -fx-background-color: #1b6b3a; }
+.chat-system-error { -fx-background-color: #b02a37; }
+.chat-system-warn { -fx-background-color: #7a5900; }
+.starter-prompt {
+    -fx-base: white;
+    -fx-text-fill: #0b5ed2;
+    -fx-border-color: #cfe2f3;
+    -fx-background-radius: 15;
+    -fx-font-size: 12px;
+    -fx-cursor: hand;
+}
+
+/* ===== Dashboard ===== */
+.dashboard-root {
+    -fx-background-color: #f8f9fa;
+}
+.dashboard-item {
+    -fx-border-color: #dee2e6;
+    -fx-border-width: 1;
+    -fx-padding: 10;
+    -fx-background-color: white;
+    -fx-border-radius: 5;
+    -fx-background-radius: 5;
+}
+.dashboard-item-title {
+    -fx-font-weight: bold;
+    -fx-font-size: 14px;
+    -fx-text-fill: #212529;
+}
+.badge {
+    -fx-background-color: #d1e7dd;
+    -fx-text-fill: #0f5132;
+    -fx-background-radius: 4;
+    -fx-padding: 3 8 3 8;
+    -fx-font-size: 11px;
+}

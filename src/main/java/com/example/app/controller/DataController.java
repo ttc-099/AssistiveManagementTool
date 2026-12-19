@@ -1,38 +1,67 @@
 package com.example.app.controller;
 
+import com.example.app.db.DatabaseManager;
+import com.example.app.db.DatabaseSetupService;
 import com.example.app.model.FilterStateRegistry;
 import com.example.app.model.MultiSheetModel;
 import com.example.app.service.aiUsages.QwenAgentService;
+import com.example.app.util.Ui;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
+import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.IntegerProperty;
+import javafx.beans.property.SimpleBooleanProperty;
+import javafx.beans.property.SimpleIntegerProperty;
 import javafx.beans.property.SimpleStringProperty;
+import javafx.beans.property.StringProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
 import javafx.collections.transformation.FilteredList;
 import javafx.collections.transformation.SortedList;
+import javafx.concurrent.Task;
+import javafx.css.PseudoClass;
 import javafx.fxml.FXML;
 import javafx.geometry.Insets;
-import javafx.scene.Scene;
 import javafx.scene.control.*;
-import javafx.scene.input.*;
 import javafx.scene.layout.VBox;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
+import javafx.scene.input.KeyCode;
 import javafx.util.Callback;
+import javafx.util.Duration;
 import org.controlsfx.control.CheckComboBox;
 import org.controlsfx.control.CheckListView;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Predicate;
-import java.util.stream.Collectors;
 
+/**
+ * Table tab. Rows come from the imported workbook, and from the SQLite copy
+ * once the file has been ingested, so that every row carries its _row_id and
+ * edits are written back to the database.
+ */
 public class DataController {
+
+    /** Key under which the SQLite row id is stored in each row map. */
+    public static final String ROW_ID_KEY = "_row_id";
+
+    private static final String SAVE_OK = "#1b6b3a";
+    private static final String SAVE_ERROR = "#b02a37";
+    private static final String SAVE_BUSY = "#5a6268";
+    private static final PseudoClass MODIFIED = PseudoClass.getPseudoClass("modified");
 
     // ===== FXML FIELDS =====
     @FXML private CheckComboBox<String> columnSelector;
@@ -42,45 +71,51 @@ public class DataController {
     @FXML private TableView<Map<String, String>> dataTable;
     @FXML private Label rowCountLabel;
     @FXML private Label colCountLabel;
-
-    // Sheet selector
     @FXML private ComboBox<String> sheetSelector;
     @FXML private Label sheetStatusLabel;
     @FXML private Label rowStatusLabel;
     @FXML private Label colStatusLabel;
+    @FXML private Label statusLabel;
     @FXML private Label saveStatusLabel;
-    @FXML private Label bottomRowCountLabel;
-    @FXML private Label bottomColCountLabel;
-
-    // Select All / Deselect All
     @FXML private CheckBox selectAllColumnsCheckBox;
+    @FXML private Button refreshBtn;
 
-    // ===== SERVICES =====
-    // shared singleton: ONE model in RAM, loaded async — never construct per-controller
-    private final QwenAgentService qwenService = QwenAgentService.getInstance();
-
-    // ===== DATA =====
+    // ===== STATE =====
     private MultiSheetModel multiSheetModel;
     private String currentSheet;
+    private List<String> currentHeaders = List.of();
     private ObservableList<Map<String, String>> masterData = FXCollections.observableArrayList();
     private FilteredList<Map<String, String>> filteredData;
     private SortedList<Map<String, String>> sortedData;
     private final FilterStateRegistry filterRegistry = new FilterStateRegistry();
-    private com.example.app.db.DatabaseManager dbManager;
-    private final ExecutorService dbExecutor = Executors.newSingleThreadExecutor();
+    private final Map<String, Predicate<Map<String, String>>> uniquePredicates = new HashMap<>();
     private final Set<String> modifiedRowIds = new HashSet<>();
 
-    // ===== FIX: Flag to prevent recursive updates =====
-    private boolean isUpdatingColumns = false;
-    // ===== FIX: Flag to prevent paste recursion =====
-    private boolean isPasting = false;
+    private DatabaseManager dbManager;
+    /** Single writer for cell edits. Daemon threads keep the JVM exit clean. */
+    private final ExecutorService dbExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "data-db-writer");
+        t.setDaemon(true);
+        return t;
+    });
 
-    // ===== EDITING SUPPORT =====
+    private boolean isUpdatingColumns = false;
+    private boolean isPasting = false;
     private boolean isEditingEnabled = true;
     private final Clipboard systemClipboard = Clipboard.getSystemClipboard();
 
+    private final PauseTransition statusReset = new PauseTransition(Duration.seconds(4));
+    private final PauseTransition searchDelay = new PauseTransition(Duration.millis(300));
+    private String statusBaseline = "";
+
+    // ===== OBSERVABLE STATE FOR OTHER TABS =====
+    private final IntegerProperty dataVersion = new SimpleIntegerProperty(0);
+    private final BooleanProperty busy = new SimpleBooleanProperty(false);
+    private final StringProperty footerRowCount = new SimpleStringProperty("0 rows");
+    private final StringProperty footerColumnCount = new SimpleStringProperty("0 columns");
+
     // ================================================================
-    // SETTERS
+    // PUBLIC API
     // ================================================================
 
     public void setData(MultiSheetModel model, String sheetName) {
@@ -91,8 +126,7 @@ public class DataController {
         if (model != null && sheetName != null) {
             isUpdatingColumns = true;
             try {
-                List<String> sheetNames = model.getSheetNames();
-                sheetSelector.getItems().setAll(sheetNames);
+                sheetSelector.getItems().setAll(model.getSheetNames());
                 sheetSelector.getSelectionModel().select(sheetName);
             } finally {
                 isUpdatingColumns = false;
@@ -113,11 +147,20 @@ public class DataController {
         return currentSheet;
     }
 
+    /** Column names of the sheet currently shown, without the row id. */
+    public List<String> getCurrentHeaders() {
+        return currentHeaders;
+    }
+
     public TableView<Map<String, String>> getDataTable() {
         return dataTable;
     }
 
-    public void setDatabaseManager(com.example.app.db.DatabaseManager dbManager) {
+    public DatabaseManager getDatabaseManager() {
+        return dbManager;
+    }
+
+    public void setDatabaseManager(DatabaseManager dbManager) {
         this.dbManager = dbManager;
     }
 
@@ -126,13 +169,41 @@ public class DataController {
         dataTable.setEditable(enabled);
     }
 
+    /** Increments every time the table shows a new or reloaded sheet. */
+    public IntegerProperty dataVersionProperty() {
+        return dataVersion;
+    }
+
+    /** True while a sheet is being read from SQLite. */
+    public BooleanProperty busyProperty() {
+        return busy;
+    }
+
+    public void setBusy(boolean value) {
+        busy.set(value);
+    }
+
+    /** Row count after filters, for the main window footer. */
+    public StringProperty footerRowCountProperty() {
+        return footerRowCount;
+    }
+
+    /** Number of visible columns, for the main window footer. */
+    public StringProperty footerColumnCountProperty() {
+        return footerColumnCount;
+    }
+
+    /** Releases the writer thread when the main window closes. */
+    public void shutdown() {
+        dbExecutor.shutdownNow();
+    }
+
     // ================================================================
     // INITIALIZATION
     // ================================================================
 
     @FXML
     public void initialize() {
-        // Column selector listener - check flag to prevent recursion
         columnSelector.getCheckModel().getCheckedItems().addListener((ListChangeListener<String>) c -> {
             if (!isUpdatingColumns) {
                 updateTableColumns();
@@ -141,54 +212,58 @@ public class DataController {
             }
         });
 
-        // Filter listeners
         startDatePicker.valueProperty().addListener((obs, oldVal, newVal) -> applyGlobalFilters());
         endDatePicker.valueProperty().addListener((obs, oldVal, newVal) -> applyGlobalFilters());
-        searchField.textProperty().addListener((obs, oldVal, newVal) -> applyGlobalFilters());
 
-        // Sheet selector listener
-        if (sheetSelector != null) {
-            sheetSelector.valueProperty().addListener((obs, oldVal, newVal) -> {
-                if (newVal != null && !newVal.equals(oldVal)) {
-                    handleSheetChange();
-                }
-            });
-        }
+        // Debounce typing so each keystroke does not refilter the whole sheet
+        searchField.textProperty().addListener((obs, oldVal, newVal) -> {
+            searchDelay.stop();
+            searchDelay.playFromStart();
+        });
+        searchDelay.setOnFinished(e -> applyGlobalFilters());
 
-        // Setup table
-        dataTable.setPlaceholder(new Label("No data loaded. Use 'Open File' to begin."));
-        setupAlternatingRows(dataTable);
+        sheetSelector.valueProperty().addListener((obs, oldVal, newVal) -> {
+            if (newVal != null && !newVal.equals(oldVal) && !isUpdatingColumns) {
+                handleSheetChange();
+            }
+        });
 
-        // Enable cell editing
+        dataTable.setPlaceholder(new Label("No data loaded. Use Open File to begin."));
         setupEditableTable();
-
-        // Connect Database to DataController
-        if (dbManager == null && qwenService != null) {
-            dbManager = qwenService.getDatabaseManager();
-        }
-
-        // ===== FIX: Keyboard shortcuts for copy/paste =====
         setupKeyboardShortcuts();
 
-        // Setup Select All checkbox
+        if (dbManager == null) {
+            dbManager = qwenDatabase();
+        }
+        if (refreshBtn != null) {
+            refreshBtn.disableProperty().bind(busy);
+        }
+        dataTable.disableProperty().bind(busy);
+
         if (selectAllColumnsCheckBox != null) {
             selectAllColumnsCheckBox.setSelected(true);
             selectAllColumnsCheckBox.setOnAction(e -> handleSelectAllColumns());
         }
 
-        System.out.println("✅ DataController initialized");
+        statusReset.setOnFinished(e -> setStatusText(statusBaseline));
+    }
+
+    private static DatabaseManager qwenDatabase() {
+        try {
+            return QwenAgentService.getInstance().getDatabaseManager();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     // ================================================================
     // SELECT ALL / DESELECT ALL COLUMNS
     // ================================================================
 
-    @FXML
     private void handleSelectAllColumns() {
         if (selectAllColumnsCheckBox == null || columnSelector == null) return;
 
-        boolean selected = selectAllColumnsCheckBox.isSelected();
-        if (selected) {
+        if (selectAllColumnsCheckBox.isSelected()) {
             columnSelector.getCheckModel().checkAll();
         } else {
             columnSelector.getCheckModel().clearChecks();
@@ -201,15 +276,12 @@ public class DataController {
         int totalItems = columnSelector.getItems().size();
         int checkedItems = columnSelector.getCheckModel().getCheckedItems().size();
 
-        if (totalItems == 0) {
+        if (totalItems == 0 || checkedItems == 0) {
             selectAllColumnsCheckBox.setIndeterminate(false);
             selectAllColumnsCheckBox.setSelected(false);
         } else if (checkedItems == totalItems) {
             selectAllColumnsCheckBox.setIndeterminate(false);
             selectAllColumnsCheckBox.setSelected(true);
-        } else if (checkedItems == 0) {
-            selectAllColumnsCheckBox.setIndeterminate(false);
-            selectAllColumnsCheckBox.setSelected(false);
         } else {
             selectAllColumnsCheckBox.setIndeterminate(true);
         }
@@ -223,211 +295,151 @@ public class DataController {
         dataTable.setEditable(true);
         dataTable.getSelectionModel().setCellSelectionEnabled(true);
         dataTable.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
-
-        // ===== FIX: Request focus when clicked =====
-        dataTable.setOnMouseClicked(event -> {
-            dataTable.requestFocus();
-        });
-
-        // Direct typing to edit
-        dataTable.setOnKeyPressed(event -> {
-            if (isEditingEnabled && !event.isControlDown() && !event.isAltDown() &&
-                    (event.getCode().isLetterKey() || event.getCode().isDigitKey() || event.getCode() == KeyCode.SPACE)) {
-
-                TablePosition<Map<String, String>, ?> pos = dataTable.getFocusModel().getFocusedCell();
-                if (pos != null && pos.getTableColumn() != null) {
-                    dataTable.edit(pos.getRow(), pos.getTableColumn());
-                }
-            }
-        });
     }
 
-    /**
-     * Create an editable cell for a TableColumn
-     */
-    private <T> Callback<TableColumn<Map<String, String>, T>, TableCell<Map<String, String>, T>>
+    /** The data key of a column. Headers keep their text, the key is stored in userData. */
+    private static String keyOf(TableColumn<Map<String, String>, ?> column) {
+        Object key = column.getUserData();
+        return key instanceof String s ? s : column.getText();
+    }
+
+    private Callback<TableColumn<Map<String, String>, String>, TableCell<Map<String, String>, String>>
     createEditableCellFactory() {
-        return new Callback<TableColumn<Map<String, String>, T>, TableCell<Map<String, String>, T>>() {
-            @Override
-            public TableCell<Map<String, String>, T> call(TableColumn<Map<String, String>, T> param) {
-                return new TableCell<Map<String, String>, T>() {
-                    private final TextField textField = new TextField();
+        return column -> new TableCell<>() {
+            private final TextField textField = new TextField();
 
-                    {
-                        textField.setOnAction(e -> commitEdit());
-                        textField.focusedProperty().addListener((obs, oldVal, newVal) -> {
-                            if (!newVal && isEditing()) {
-                                commitEdit();
-                            }
-                        });
-                        textField.setOnKeyPressed(event -> {
-                            if (event.getCode() == KeyCode.ESCAPE) {
-                                cancelEdit();
-                                event.consume();
-                            } else if (event.getCode() == KeyCode.TAB) {
-                                commitEdit();
-                                TableView<Map<String, String>> table = getTableView();
-                                int col = table.getColumns().indexOf(getTableColumn());
-                                if (event.isShiftDown()) {
-                                    if (col > 0) table.getSelectionModel().selectLeftCell();
-                                } else {
-                                    if (col < table.getColumns().size() - 1) table.getSelectionModel().selectRightCell();
-                                }
-                                event.consume();
-                            } else if (event.getCode() == KeyCode.ENTER) {
-                                commitEdit();
-                                TableView<Map<String, String>> table = getTableView();
-                                if (event.isShiftDown()) {
-                                    table.getSelectionModel().selectAboveCell();
-                                } else {
-                                    table.getSelectionModel().selectBelowCell();
-                                }
-                                event.consume();
-                            }
-                        });
+            {
+                textField.setOnAction(e -> commitFromEditor());
+                textField.focusedProperty().addListener((obs, oldVal, newVal) -> {
+                    if (!newVal && isEditing()) {
+                        commitFromEditor();
                     }
-
-                    @Override
-                    protected void updateItem(T item, boolean empty) {
-                        super.updateItem(item, empty);
-                        if (empty || item == null) {
-                            setText(null);
-                            setGraphic(null);
-                            setStyle("");
+                });
+                textField.setOnKeyPressed(event -> {
+                    if (event.getCode() == KeyCode.ESCAPE) {
+                        cancelEdit();
+                        event.consume();
+                    } else if (event.getCode() == KeyCode.TAB) {
+                        commitFromEditor();
+                        TableView<Map<String, String>> table = getTableView();
+                        int col = table.getColumns().indexOf(getTableColumn());
+                        if (event.isShiftDown()) {
+                            if (col > 0) table.getSelectionModel().selectLeftCell();
+                        } else if (col < table.getColumns().size() - 1) {
+                            table.getSelectionModel().selectRightCell();
+                        }
+                        event.consume();
+                    } else if (event.getCode() == KeyCode.ENTER) {
+                        commitFromEditor();
+                        if (event.isShiftDown()) {
+                            getTableView().getSelectionModel().selectAboveCell();
                         } else {
-                            setText(item.toString());
-                            setGraphic(null);
-                            Map<String, String> row = getTableRow() != null ? getTableRow().getItem() : null;
-                            if (row != null && modifiedRowIds.contains(row.get("_row_id"))) {
-                                setStyle("-fx-background-color: #fff9c4;");
-                            } else {
-                                setStyle("");
-                            }
+                            getTableView().getSelectionModel().selectBelowCell();
                         }
+                        event.consume();
                     }
+                });
+            }
 
-                    @Override
-                    public void startEdit() {
-                        if (!isEditingEnabled) return;
-                        super.startEdit();
-                        String currentValue = getItem() != null ? getItem().toString() : "";
-                        textField.setText(currentValue);
-                        setText(null);
-                        setGraphic(textField);
-                        textField.requestFocus();
-                        textField.selectAll();
-                    }
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                    pseudoClassStateChanged(MODIFIED, false);
+                } else {
+                    setText(item);
+                    Map<String, String> row = getTableRow() != null ? getTableRow().getItem() : null;
+                    boolean modified = row != null && modifiedRowIds.contains(row.get(ROW_ID_KEY));
+                    pseudoClassStateChanged(MODIFIED, modified);
+                }
+            }
 
-                    @Override
-                    public void cancelEdit() {
-                        super.cancelEdit();
-                        setText(getItem() != null ? getItem().toString() : "");
-                        setGraphic(null);
-                    }
+            @Override
+            public void startEdit() {
+                if (!isEditingEnabled) return;
+                super.startEdit();
+                textField.setText(getItem() != null ? getItem() : "");
+                setText(null);
+                setGraphic(textField);
+                textField.requestFocus();
+                textField.selectAll();
+            }
 
-                    @Override
-                    public void commitEdit(T newValue) {
-                        super.commitEdit(newValue);
-                        updateCellInMasterData(newValue != null ? newValue.toString() : "");
-                    }
+            @Override
+            public void cancelEdit() {
+                super.cancelEdit();
+                setGraphic(null);
+            }
 
-                    private void commitEdit() {
-                        if (!isEditing()) return;
-                        String newValue = textField.getText();
-                        @SuppressWarnings("unchecked")
-                        T typedValue = (T) newValue;
-                        commitEdit(typedValue);
-                    }
+            @Override
+            public void commitEdit(String newValue) {
+                super.commitEdit(newValue);
+                setGraphic(null);
+                updateCellInMasterData(newValue != null ? newValue : "");
+            }
 
-                    private void updateCellInMasterData(String newValue) {
-                        Map<String, String> row = getTableRow() != null ? getTableRow().getItem() : null;
-                        if (row != null) {
-                            String columnName = getTableColumn().getText();
-                            String oldVal = row.get(columnName);
-                            if (Objects.equals(oldVal, newValue)) return;
+            private void commitFromEditor() {
+                if (!isEditing()) return;
+                commitEdit(textField.getText());
+            }
 
-                            row.put(columnName, newValue);
-                            String rowId = row.get("_row_id");
-                            if (rowId != null) {
-                                modifiedRowIds.add(rowId);
-                                syncUpdateToDatabase(rowId, columnName, newValue);
-                                setStyle("-fx-background-color: #fff9c4;");
-                            }
-                            getTableView().refresh();
-                        }
-                    }
-                };
+            private void updateCellInMasterData(String newValue) {
+                Map<String, String> row = getTableRow() != null ? getTableRow().getItem() : null;
+                if (row == null || getTableColumn() == null) return;
+
+                String columnKey = keyOf(getTableColumn());
+                String oldVal = row.get(columnKey);
+                if (Objects.equals(oldVal, newValue)) return;
+
+                row.put(columnKey, newValue);
+                String rowId = row.get(ROW_ID_KEY);
+                if (rowId != null) {
+                    modifiedRowIds.add(rowId);
+                    saveCellEdits(List.of(Map.of("id", rowId, "col", columnKey, "val", newValue)));
+                }
+                getTableView().refresh();
             }
         };
     }
 
     // ================================================================
-    // COPY / PASTE SUPPORT
+    // COPY / PASTE (only when the table itself has focus)
     // ================================================================
 
     private void setupKeyboardShortcuts() {
-        // ===== FIX: Use scene-wide event filter =====
-        dataTable.sceneProperty().addListener((obs, oldScene, newScene) -> {
-            if (newScene != null) {
-                newScene.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
-                    if (event.isControlDown() && event.getCode() == KeyCode.C) {
-                        if (!dataTable.getSelectionModel().getSelectedCells().isEmpty()) {
-                            handleCopy();
-                            event.consume();
-                        }
-                    } else if (event.isControlDown() && event.getCode() == KeyCode.V) {
-                        if (!dataTable.getSelectionModel().getSelectedCells().isEmpty()) {
-                            handlePaste();
-                            event.consume();
-                        }
-                    }
-                });
-            }
-        });
-
-        // Add to current scene if available
-        Scene scene = dataTable.getScene();
-        if (scene != null) {
-            scene.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
-                if (event.isControlDown() && event.getCode() == KeyCode.C) {
-                    if (!dataTable.getSelectionModel().getSelectedCells().isEmpty()) {
-                        handleCopy();
-                        event.consume();
-                    }
-                } else if (event.isControlDown() && event.getCode() == KeyCode.V) {
-                    if (!dataTable.getSelectionModel().getSelectedCells().isEmpty()) {
-                        handlePaste();
-                        event.consume();
-                    }
-                }
-            });
-        }
-
-        // Backup: direct key handler on table
         dataTable.setOnKeyPressed(event -> {
+            // Keys typed inside the cell editor belong to the editor.
+            if (dataTable.getEditingCell() != null) return;
+
             if (event.isControlDown() && event.getCode() == KeyCode.C) {
                 if (!dataTable.getSelectionModel().getSelectedCells().isEmpty()) {
                     handleCopy();
                     event.consume();
                 }
-            } else if (event.isControlDown() && event.getCode() == KeyCode.V) {
+                return;
+            }
+            if (event.isControlDown() && event.getCode() == KeyCode.V) {
                 if (!dataTable.getSelectionModel().getSelectedCells().isEmpty()) {
                     handlePaste();
                     event.consume();
                 }
+                return;
+            }
+            if (isEditingEnabled && !event.isControlDown() && !event.isAltDown() && !event.isShiftDown()
+                    && (event.getCode().isLetterKey() || event.getCode().isDigitKey() || event.getCode() == KeyCode.SPACE)) {
+                TablePosition<Map<String, String>, ?> pos = dataTable.getFocusModel().getFocusedCell();
+                if (pos != null && pos.getTableColumn() != null && pos.getRow() >= 0) {
+                    dataTable.edit(pos.getRow(), pos.getTableColumn());
+                    event.consume();
+                }
             }
         });
-
-        System.out.println("✅ Keyboard shortcuts (Ctrl+C, Ctrl+V) enabled for table");
     }
 
     @FXML
     private void handleCopy() {
-        System.out.println("📋 Copy triggered!");
-
         ObservableList<TablePosition> selectedCells = dataTable.getSelectionModel().getSelectedCells();
-        System.out.println("   Selected cells: " + selectedCells.size());
-
         if (selectedCells.isEmpty()) {
             showStatusMessage("No cells selected to copy");
             return;
@@ -442,130 +454,103 @@ public class DataController {
             return Integer.compare(a.getColumn(), b.getColumn());
         });
 
+        int copied = 0;
         for (TablePosition pos : sortedCells) {
             int row = pos.getRow();
             int col = pos.getColumn();
-
+            if (row < 0 || row >= dataTable.getItems().size() || col < 0 || col >= dataTable.getColumns().size()) {
+                continue;
+            }
             if (row != currentRow && currentRow != -1) {
                 clipboardContent.append("\n");
             }
             currentRow = row;
 
-            Map<String, String> rowData = dataTable.getItems().get(row);
-            if (rowData != null) {
-                String columnName = dataTable.getColumns().get(col).getText();
-                String value = rowData.getOrDefault(columnName, "");
-                if (clipboardContent.length() > 0 && clipboardContent.charAt(clipboardContent.length() - 1) != '\n') {
-                    clipboardContent.append("\t");
-                }
-                clipboardContent.append(value);
+            String value = dataTable.getItems().get(row).getOrDefault(keyOf(dataTable.getColumns().get(col)), "");
+            if (copied > 0 && clipboardContent.charAt(clipboardContent.length() - 1) != '\n') {
+                clipboardContent.append("\t");
             }
+            clipboardContent.append(value);
+            copied++;
+        }
+
+        if (copied == 0) {
+            showStatusMessage("No cells selected to copy");
+            return;
         }
 
         ClipboardContent content = new ClipboardContent();
         content.putString(clipboardContent.toString());
         systemClipboard.setContent(content);
 
-        System.out.println("   Copied: '" + clipboardContent.toString() + "'");
-        showStatusMessage("Copied " + selectedCells.size() + " cell(s) to clipboard");
+        showStatusMessage("Copied " + copied + " cell" + (copied == 1 ? "" : "s"));
     }
 
     @FXML
     private void handlePaste() {
-        // Prevent recursive paste
         if (isPasting) return;
         isPasting = true;
 
         try {
-            System.out.println("📋 Paste triggered!");
-
             if (!systemClipboard.hasString()) {
                 showStatusMessage("Clipboard is empty or does not contain text");
                 return;
             }
 
             String clipboardText = systemClipboard.getString();
-            System.out.println("   Clipboard text: '" + clipboardText + "'");
-
             if (clipboardText == null || clipboardText.trim().isEmpty()) {
                 showStatusMessage("Clipboard is empty");
                 return;
             }
 
             ObservableList<TablePosition> selectedCells = dataTable.getSelectionModel().getSelectedCells();
-            System.out.println("   Selected cells: " + selectedCells.size());
-
             if (selectedCells.isEmpty()) {
-                showStatusMessage("Please select cells to paste into");
+                showStatusMessage("Select cells to paste into");
                 return;
             }
 
-            // Parse clipboard data
-            String[] rows = clipboardText.split("\\R");
+            String[] rows = clipboardText.split("\\R", -1);
             String[][] values = new String[rows.length][];
             int maxCols = 0;
-
             for (int i = 0; i < rows.length; i++) {
-                String row = rows[i];
-                if (row == null || row.trim().isEmpty()) {
-                    values[i] = new String[0];
-                    continue;
-                }
-                values[i] = row.split("\t", -1);
+                values[i] = rows[i].split("\t", -1);
                 maxCols = Math.max(maxCols, values[i].length);
-            }
-
-            if (maxCols == 0) {
-                showStatusMessage("No data to paste");
-                return;
             }
 
             TablePosition anchor = selectedCells.get(0);
             int startRow = anchor.getRow();
-            int startCol = dataTable.getColumns().indexOf(anchor.getTableColumn());
-            if (startCol == -1) startCol = 0;
+            int startCol = anchor.getColumn();
+            int totalColumns = dataTable.getColumns().size();
+            if (startRow < 0 || startCol < 0 || startCol >= totalColumns) {
+                showStatusMessage("Select a cell to paste into");
+                return;
+            }
 
             List<Map<String, Object>> batch = new ArrayList<>();
             int pastedRows = 0;
-            int pastedCols = 0;
+            int pastedCells = 0;
 
-            // Single value into multiple selected cells
             if (selectedCells.size() > 1 && values.length == 1 && values[0].length == 1) {
+                // One value filled into every selected cell
                 String value = values[0][0];
                 for (TablePosition pos : selectedCells) {
-                    Map<String, String> rowData = dataTable.getItems().get(pos.getRow());
-                    if (rowData == null) continue;
-
-                    String colName = pos.getTableColumn().getText();
-                    if (colName == null) continue;
-
-                    String oldValue = rowData.get(colName);
-                    if (Objects.equals(oldValue, value)) continue;
-
-                    rowData.put(colName, value);
-                    String rowId = rowData.get("_row_id");
-                    if (rowId != null) {
-                        modifiedRowIds.add(rowId);
-                        batch.add(Map.of("id", rowId, "col", colName, "val", value));
+                    if (pos.getRow() < 0 || pos.getRow() >= dataTable.getItems().size()
+                            || pos.getColumn() < 0 || pos.getColumn() >= totalColumns) {
+                        continue;
                     }
-                    pastedCols++;
+                    pastedCells += applyCellValue(dataTable.getItems().get(pos.getRow()),
+                            keyOf(dataTable.getColumns().get(pos.getColumn())), value, batch) ? 1 : 0;
                 }
-                showStatusMessage("Filled " + pastedCols + " cell(s) with same value");
+                showStatusMessage("Filled " + pastedCells + " cell" + (pastedCells == 1 ? "" : "s"));
             } else {
-                // Block paste
                 List<TablePosition> sortedSelection = new ArrayList<>(selectedCells);
                 sortedSelection.sort((pos1, pos2) -> {
                     int rowCompare = Integer.compare(pos1.getRow(), pos2.getRow());
                     if (rowCompare != 0) return rowCompare;
                     return Integer.compare(pos1.getColumn(), pos2.getColumn());
                 });
-
-                TablePosition startPos = sortedSelection.get(0);
-                startRow = startPos.getRow();
-                startCol = dataTable.getColumns().indexOf(startPos.getTableColumn());
-                if (startCol == -1) startCol = 0;
-
-                int totalColumns = dataTable.getColumns().size();
+                startRow = sortedSelection.get(0).getRow();
+                startCol = sortedSelection.get(0).getColumn();
                 int pasteCols = Math.min(maxCols, totalColumns - startCol);
 
                 for (int r = 0; r < values.length && r + startRow < dataTable.getItems().size(); r++) {
@@ -574,300 +559,358 @@ public class DataController {
 
                     String[] rowValues = values[r];
                     int colsToPaste = Math.min(rowValues.length, pasteCols);
-
+                    boolean rowChanged = false;
                     for (int c = 0; c < colsToPaste; c++) {
-                        TableColumn<Map<String, String>, ?> column = dataTable.getColumns().get(startCol + c);
-                        String colName = column.getText();
-                        if (colName == null) continue;
-
                         String value = rowValues[c] != null ? rowValues[c] : "";
-                        String oldValue = rowData.get(colName);
-                        if (Objects.equals(oldValue, value)) continue;
-
-                        rowData.put(colName, value);
-                        String rowId = rowData.get("_row_id");
-                        if (rowId != null) {
-                            modifiedRowIds.add(rowId);
-                            batch.add(Map.of("id", rowId, "col", colName, "val", value));
-                        }
-                        pastedCols++;
+                        rowChanged |= applyCellValue(rowData, keyOf(dataTable.getColumns().get(startCol + c)), value, batch);
                     }
-                    pastedRows++;
+                    if (rowChanged) pastedRows++;
                 }
-
-                showStatusMessage("Pasted " + pastedRows + " row(s), " + pastedCols + " cell(s)");
+                showStatusMessage("Pasted " + pastedRows + " row" + (pastedRows == 1 ? "" : "s")
+                        + ", " + batch.size() + " cell" + (batch.size() == 1 ? "" : "s"));
             }
 
             if (!batch.isEmpty()) {
-                syncBatchToDatabase(batch);
+                saveCellEdits(batch);
             } else {
-                showStatusMessage("No changes to save (values already match)");
+                showStatusMessage("No changes to save, the values already match");
             }
-
             dataTable.refresh();
 
         } catch (Exception e) {
-            System.err.println("❌ Paste error: " + e.getMessage());
-            e.printStackTrace();
-            showStatusMessage("Error pasting data: " + e.getMessage());
+            showStatusMessage("Error pasting data. " + e.getMessage());
             dataTable.refresh();
         } finally {
             isPasting = false;
         }
     }
 
+    /** Writes one value into the row and records the edit for the database. */
+    private boolean applyCellValue(Map<String, String> rowData, String columnKey, String value,
+                                   List<Map<String, Object>> batch) {
+        if (rowData == null || columnKey == null || ROW_ID_KEY.equals(columnKey)) return false;
+        if (Objects.equals(rowData.get(columnKey), value)) return false;
+
+        rowData.put(columnKey, value);
+        String rowId = rowData.get(ROW_ID_KEY);
+        if (rowId != null) {
+            modifiedRowIds.add(rowId);
+            batch.add(Map.of("id", rowId, "col", columnKey, "val", value));
+        }
+        return true;
+    }
+
     // ================================================================
     // DATABASE SYNC
     // ================================================================
 
-    private void syncUpdateToDatabase(String rowId, String column, String value) {
-        syncBatchToDatabase(List.of(Map.of("id", rowId, "col", column, "val", value)));
-    }
-
-    private void syncBatchToDatabase(List<Map<String, Object>> updates) {
-        if (dbManager == null || currentSheet == null || updates.isEmpty()) {
-            return;
+    /**
+     * Writes cell edits to SQLite on the writer thread. Each map holds
+     * id (the _row_id), col (the column key) and val (the new value).
+     * The future completes once the transaction has committed or failed.
+     */
+    public CompletableFuture<Void> saveCellEdits(List<Map<String, Object>> updates) {
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        if (dbManager == null || currentSheet == null || updates == null || updates.isEmpty()) {
+            done.complete(null);
+            return done;
         }
 
-        Platform.runLater(() -> updateSaveStatus("Saving...", "#6c757d"));
+        updateSaveStatus("Saving", SAVE_BUSY);
 
         dbExecutor.submit(() -> {
-            String tableName = sanitizeTableName(currentSheet);
-            Connection conn = null;
-
-            try {
-                conn = dbManager.getConnection();
+            String tableName = DatabaseSetupService.sanitizeTableName(currentSheet);
+            try (Connection conn = dbManager.getConnection()) {
                 conn.setAutoCommit(false);
-
-                // Group updates by column for better batching
-                Map<String, List<Map<String, Object>>> updatesByColumn = new HashMap<>();
-                for (Map<String, Object> update : updates) {
-                    String column = sanitizeColumnName((String) update.get("col"));
-                    updatesByColumn.computeIfAbsent(column, k -> new ArrayList<>()).add(update);
-                }
-
-                int totalUpdates = updates.size();
-                int executedUpdates = 0;
-
-                for (Map.Entry<String, List<Map<String, Object>>> entry : updatesByColumn.entrySet()) {
-                    String column = entry.getKey();
-                    List<Map<String, Object>> columnUpdates = entry.getValue();
-
-                    String sql = "UPDATE \"" + tableName + "\" SET \"" + column + "\" = ? WHERE _row_id = ?";
-
-                    try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
-                        int batchSize = 0;
-
-                        for (Map<String, Object> update : columnUpdates) {
-                            String value = (String) update.get("val");
-                            String rowId = (String) update.get("id");
-
-                            pstmt.setString(1, value != null ? value : "");
-                            pstmt.setString(2, rowId);
-                            pstmt.addBatch();
-                            batchSize++;
-
-                            if (batchSize >= 100) {
-                                pstmt.executeBatch();
-                                executedUpdates += batchSize;
-                                batchSize = 0;
-                                System.out.println("✅ Executed batch of 100 updates for column: " + column);
-                            }
-                        }
-
-                        if (batchSize > 0) {
-                            pstmt.executeBatch();
-                            executedUpdates += batchSize;
-                            System.out.println("✅ Executed final batch of " + batchSize + " updates for column: " + column);
-                        }
-                    }
-                }
-
+                int executed = executeUpdates(conn, tableName, updates);
                 conn.commit();
-                System.out.println("✅ Database sync complete: " + totalUpdates + " updates");
 
-                int finalExecuted = executedUpdates;
                 Platform.runLater(() -> {
-                    modifiedRowIds.clear();
-                    updateSaveStatus("✅ Saved (" + finalExecuted + " updates)", "#28a745");
+                    for (Map<String, Object> update : updates) {
+                        modifiedRowIds.remove((String) update.get("id"));
+                    }
+                    updateSaveStatus("Saved " + executed + " change" + (executed == 1 ? "" : "s"), SAVE_OK);
                     dataTable.refresh();
                 });
+                done.complete(null);
 
-            } catch (SQLException e) {
-                System.err.println("❌ Database sync error: " + e.getMessage());
-                e.printStackTrace();
-
-                if (conn != null) {
-                    try {
-                        conn.rollback();
-                        System.out.println("🔄 Transaction rolled back");
-                    } catch (SQLException rollbackEx) {
-                        System.err.println("⚠️ Rollback failed: " + rollbackEx.getMessage());
-                    }
-                }
-
+            } catch (SQLException | RuntimeException e) {
                 Platform.runLater(() -> {
-                    updateSaveStatus("❌ Error", "#dc3545");
-                    showError("Database Sync Error",
-                            "Failed to update database: " + e.getMessage() +
-                                    "\n\nYour changes are still visible in the table but may not be saved.\n" +
-                                    "Try refreshing the data or check your database connection.");
+                    updateSaveStatus("Save failed", SAVE_ERROR);
+                    Ui.showError(Ui.ownerOf(dataTable), "Database Sync Error",
+                            "The change is shown in the table but was not saved to the database.\n"
+                                    + "Close any program that has app_data/bistro_temp.db open, then make the change again.");
                 });
-
-            } finally {
-                if (conn != null) {
-                    try {
-                        conn.setAutoCommit(true);
-                    } catch (SQLException e) {
-                        // Ignore
-                    }
-                }
+                done.completeExceptionally(e);
             }
         });
+        return done;
+    }
+
+    private int executeUpdates(Connection conn, String tableName, List<Map<String, Object>> updates) throws SQLException {
+        Map<String, List<Map<String, Object>>> byColumn = new LinkedHashMap<>();
+        for (Map<String, Object> update : updates) {
+            byColumn.computeIfAbsent(DatabaseSetupService.sanitizeColumnName((String) update.get("col")),
+                    k -> new ArrayList<>()).add(update);
+        }
+
+        int executed = 0;
+        for (Map.Entry<String, List<Map<String, Object>>> entry : byColumn.entrySet()) {
+            String sql = "UPDATE \"" + tableName + "\" SET \"" + entry.getKey() + "\" = ? WHERE _row_id = ?";
+            try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
+                int pending = 0;
+                for (Map<String, Object> update : entry.getValue()) {
+                    String value = (String) update.get("val");
+                    pstmt.setString(1, value != null ? value : "");
+                    pstmt.setInt(2, Integer.parseInt((String) update.get("id")));
+                    pstmt.addBatch();
+                    if (++pending >= 200) {
+                        executed += sum(pstmt.executeBatch());
+                        pending = 0;
+                    }
+                }
+                if (pending > 0) {
+                    executed += sum(pstmt.executeBatch());
+                }
+            }
+        }
+        return executed;
+    }
+
+    private static int sum(int[] counts) {
+        int total = 0;
+        for (int c : counts) {
+            total += Math.max(c, 0);
+        }
+        return total;
+    }
+
+    private void updateSaveStatus(String text, String color) {
+        if (saveStatusLabel != null) {
+            saveStatusLabel.setText(text);
+            saveStatusLabel.setStyle("-fx-text-fill: " + color + ";");
+        }
     }
 
     // ================================================================
     // SHEET LOADING
     // ================================================================
 
+    /** Shows a sheet of the imported workbook. */
     public void loadSheet(String sheetName) {
-        if (multiSheetModel == null || sheetName == null) {
-            System.out.println("⚠️ loadSheet: multiSheetModel or sheetName is null");
-            return;
-        }
+        if (multiSheetModel == null || sheetName == null) return;
 
         MultiSheetModel.SheetData sheetData = multiSheetModel.getSheet(sheetName);
-        if (sheetData == null) {
-            System.out.println("⚠️ loadSheet: SheetData is null for: " + sheetName);
-            return;
-        }
-
-        currentSheet = sheetName;
-        System.out.println("📊 Loading sheet: " + sheetName +
-                " (" + sheetData.getRowCount() + " rows, " +
-                sheetData.getColumnCount() + " columns)");
+        if (sheetData == null) return;
 
         if (sheetData.getRows().isEmpty()) {
-            masterData = FXCollections.observableArrayList();
-            filteredData = new FilteredList<>(masterData, p -> true);
-            sortedData = new SortedList<>(filteredData);
-            sortedData.comparatorProperty().bind(dataTable.comparatorProperty());
-            dataTable.setItems(sortedData);
-            dataTable.getColumns().clear();
-
-            rowCountLabel.setText("0 rows loaded");
-            colCountLabel.setText("0 columns selected");
-
-            if (sheetStatusLabel != null) {
-                sheetStatusLabel.setText("Sheet: " + sheetName + " (empty)");
-            }
-
-            dataTable.setPlaceholder(new Label("Sheet '" + sheetName + "' has no data rows."));
+            showEmptySheet(sheetName);
             return;
         }
+        populateSheet(sheetName, new ArrayList<>(sheetData.getHeaders()), new ArrayList<>(sheetData.getRows()));
+    }
 
-        // ===== FIX: Set flag to prevent listener from triggering =====
+    private void showEmptySheet(String sheetName) {
+        currentSheet = sheetName;
+        currentHeaders = List.of();
+        lastLoadedHeaders = List.of();
         isUpdatingColumns = true;
-
         try {
-            // Clear existing columns
-            dataTable.getColumns().clear();
-
-            // Create new ObservableList from sheet data
             masterData = FXCollections.observableArrayList();
-            masterData.addAll(sheetData.getRows());
-            System.out.println("🔍 DEBUG: masterData size = " + masterData.size());
-
-            // Update column selector (listener won't fire because flag is true)
-            List<String> headers = sheetData.getHeaders();
-            columnSelector.getItems().setAll(headers);
-            columnSelector.getCheckModel().checkAll();
-
-            // Recreate filtered and sorted lists
             filteredData = new FilteredList<>(masterData, p -> true);
             sortedData = new SortedList<>(filteredData);
             sortedData.comparatorProperty().bind(dataTable.comparatorProperty());
-
-            // Set items on the table
             dataTable.setItems(sortedData);
-            System.out.println("🔍 DEBUG: dataTable items set, size = " + dataTable.getItems().size());
-
-            // Apply filters and update UI
+            dataTable.getColumns().clear();
+            columnSelector.getItems().clear();
             filterRegistry.clear();
-            applyGlobalFilters();
-
-            // Temporarily unset flag so updateTableColumns can run
-            isUpdatingColumns = false;
-            updateTableColumns();
-            isUpdatingColumns = true;
-
-            // Update metadata labels
-            updateMetadataLabels();
-
-            // Update Select All checkbox
-            updateSelectAllCheckBox();
-
-            // Update status labels
-            if (sheetStatusLabel != null) {
-                sheetStatusLabel.setText("Sheet: " + sheetName);
-            }
-            if (rowStatusLabel != null) {
-                rowStatusLabel.setText("Rows: " + sheetData.getRowCount());
-            }
-            if (colStatusLabel != null) {
-                colStatusLabel.setText("Columns: " + sheetData.getColumnCount());
-            }
-            if (bottomRowCountLabel != null) {
-                bottomRowCountLabel.setText(sheetData.getRowCount() + " rows");
-            }
-            if (bottomColCountLabel != null) {
-                bottomColCountLabel.setText(sheetData.getColumnCount() + " columns");
-            }
-
-            dataTable.setPlaceholder(new Label("No records match the active criteria."));
-            dataTable.refresh();
-
-            System.out.println("✅ Loaded sheet: " + sheetName +
-                    " (" + sheetData.getRowCount() + " rows, " +
-                    sheetData.getColumnCount() + " columns)");
-            System.out.println("🔍 DEBUG: Table columns = " + dataTable.getColumns().size());
-            System.out.println("🔍 DEBUG: Table items = " + dataTable.getItems().size());
-
+            uniquePredicates.clear();
         } finally {
-            // ===== FIX: Always reset the flag =====
             isUpdatingColumns = false;
+        }
+        dataTable.setPlaceholder(new Label("Sheet " + sheetName + " has no data rows."));
+        sheetStatusLabel.setText("Sheet " + sheetName + " (no data rows)");
+        updateMetadataLabels();
+        dataVersion.set(dataVersion.get() + 1);
+    }
+
+    private void populateSheet(String sheetName, List<String> headers, List<Map<String, String>> rows) {
+        currentSheet = sheetName;
+        currentHeaders = List.copyOf(headers);
+        boolean sameColumns = currentHeaders.equals(lastLoadedHeaders) && !currentHeaders.isEmpty();
+
+        isUpdatingColumns = true;
+        try {
+            dataTable.getColumns().clear();
+            masterData = FXCollections.observableArrayList(rows);
+
+            if (!sameColumns) {
+                // A different sheet: reset column choice and per-column filters
+                columnSelector.getItems().setAll(currentHeaders);
+                columnSelector.getCheckModel().checkAll();
+                filterRegistry.clear();
+                uniquePredicates.clear();
+            }
+
+            filteredData = new FilteredList<>(masterData, p -> true);
+            sortedData = new SortedList<>(filteredData);
+            sortedData.comparatorProperty().bind(dataTable.comparatorProperty());
+            dataTable.setItems(sortedData);
+        } finally {
+            isUpdatingColumns = false;
+        }
+
+        updateTableColumns();
+        applyGlobalFilters();
+        updateMetadataLabels();
+        updateSelectAllCheckBox();
+        updateFilterBadges();
+
+        if (sheetStatusLabel != null) sheetStatusLabel.setText("Sheet " + sheetName);
+        dataTable.setPlaceholder(new Label("No records match the active filters."));
+        dataTable.refresh();
+
+        lastLoadedHeaders = currentHeaders;
+        dataVersion.set(dataVersion.get() + 1);
+    }
+
+    private List<String> lastLoadedHeaders = List.of();
+
+    private void handleSheetChange() {
+        String selectedSheet = sheetSelector.getValue();
+        if (selectedSheet != null && !selectedSheet.equals(currentSheet)) {
+            loadSheet(selectedSheet);
+        }
+    }
+
+    @FXML
+    public void handleRefreshData() {
+        refreshData();
+    }
+
+    /**
+     * Reloads the current sheet. When the sheet exists in SQLite the rows come
+     * from there on a background thread, so edits made by the AI assistant show
+     * up. Otherwise the in-memory workbook is shown again.
+     */
+    public void refreshData() {
+        if (currentSheet == null || busy.get()) return;
+
+        if (dbManager != null) {
+            loadSheetFromDatabase(currentSheet);
+        } else if (multiSheetModel != null) {
+            loadSheet(currentSheet);
+        }
+    }
+
+    /** Forces the SQLite copy to be shown after a file has been ingested. */
+    public void reloadFromDatabase() {
+        if (currentSheet == null || dbManager == null || busy.get()) return;
+        loadSheetFromDatabase(currentSheet);
+    }
+
+    private record SheetRows(List<String> headers, List<Map<String, String>> rows) {
+    }
+
+    private void loadSheetFromDatabase(String sheetName) {
+        String table = DatabaseSetupService.sanitizeTableName(sheetName);
+        busy.set(true);
+        Task<SheetRows> task = new Task<>() {
+            @Override
+            protected SheetRows call() throws Exception {
+                if (!dbManager.tableExists(table)) {
+                    return null;
+                }
+                return readSheet(table);
+            }
+        };
+        task.setOnSucceeded(e -> {
+            busy.set(false);
+            SheetRows sheet = task.getValue();
+            if (sheet != null) {
+                if (sheetName.equals(currentSheet)) {
+                    // The database is the saved state, so no row is left marked as unsaved
+                    modifiedRowIds.clear();
+                    populateSheet(sheetName, sheet.headers(), sheet.rows());
+                }
+            } else if (multiSheetModel != null) {
+                SheetRows fallback = modelSheet(sheetName);
+                if (fallback != null && sheetName.equals(currentSheet)) {
+                    populateSheet(sheetName, fallback.headers(), fallback.rows());
+                }
+            }
+        });
+        task.setOnFailed(e -> {
+            busy.set(false);
+            Ui.showError(Ui.ownerOf(dataTable), "Reload Failed",
+                    "Could not read the sheet from the database. " + task.getException().getMessage());
+        });
+        Thread thread = new Thread(task, "sheet-db-read");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private SheetRows modelSheet(String sheetName) {
+        MultiSheetModel.SheetData sheetData = multiSheetModel.getSheet(sheetName);
+        if (sheetData == null || sheetData.getRows().isEmpty()) {
+            return null;
+        }
+        return new SheetRows(new ArrayList<>(sheetData.getHeaders()), new ArrayList<>(sheetData.getRows()));
+    }
+
+    private SheetRows readSheet(String table) throws SQLException {
+        try (Connection conn = dbManager.getConnection();
+             Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT * FROM \"" + table + "\" ORDER BY _row_id")) {
+
+            ResultSetMetaData meta = rs.getMetaData();
+            int count = meta.getColumnCount();
+            List<String> headers = new ArrayList<>();
+            int idIndex = -1;
+            for (int i = 1; i <= count; i++) {
+                String name = meta.getColumnName(i);
+                if (ROW_ID_KEY.equalsIgnoreCase(name)) {
+                    idIndex = i;
+                } else {
+                    headers.add(name);
+                }
+            }
+
+            List<Map<String, String>> rows = new ArrayList<>();
+            while (rs.next()) {
+                Map<String, String> row = new LinkedHashMap<>();
+                for (int i = 1; i <= count; i++) {
+                    String value = rs.getString(i);
+                    row.put(meta.getColumnName(i), value != null ? value : "");
+                }
+                if (idIndex > 0) {
+                    row.put(ROW_ID_KEY, String.valueOf(rs.getInt(idIndex)));
+                }
+                rows.add(row);
+            }
+            return new SheetRows(headers, rows);
         }
     }
 
     // ================================================================
-    // TABLE COLUMN UPDATE
+    // TABLE COLUMNS
     // ================================================================
 
     private void updateTableColumns() {
         dataTable.getColumns().clear();
         List<String> selectedColumns = columnSelector.getCheckModel().getCheckedItems();
 
-        System.out.println("🔍 DEBUG: updateTableColumns - creating " + selectedColumns.size() + " columns");
-
         for (String colName : selectedColumns) {
+            if (ROW_ID_KEY.equals(colName)) continue;
+
             TableColumn<Map<String, String>, String> column = new TableColumn<>(colName);
+            // The header text stays visible so sorting, editing and auto-size work.
+            // The data key lives in userData.
+            column.setUserData(colName);
             column.setCellValueFactory(data -> new SimpleStringProperty(data.getValue().getOrDefault(colName, "")));
-
-            // Make cell editable
             column.setCellFactory(createEditableCellFactory());
-
-            // Setup column menu (filters & sorting)
             setupColumnMenu(column, colName);
-
             dataTable.getColumns().add(column);
-        }
-
-        // Ensure items are still there
-        if (dataTable.getItems() == null || dataTable.getItems().isEmpty()) {
-            if (sortedData != null && !sortedData.isEmpty()) {
-                dataTable.setItems(sortedData);
-                System.out.println("🔍 DEBUG: Re-set items after column update");
-            }
         }
 
         autoSizeColumns();
@@ -879,58 +922,42 @@ public class DataController {
     // ================================================================
 
     private void setupColumnMenu(TableColumn<Map<String, String>, String> column, String colName) {
-        Label headerLabel = new Label(colName);
-
-        if (filterRegistry.hasFilter(colName)) {
-            headerLabel.setText(colName + " \u25BD");
-            headerLabel.setStyle("-fx-text-fill: #0078d4; -fx-font-weight: bold;");
-        }
-
-        headerLabel.setStyle(headerLabel.getStyle() + " -fx-cursor: hand;");
-
-        column.setGraphic(headerLabel);
-        column.setText("");
-
-        // Sort menu items
-        MenuItem sortAsc = new MenuItem("Sort A to Z ▲");
-        sortAsc.setOnAction(e -> {
-            column.setSortType(TableColumn.SortType.ASCENDING);
-            if (!dataTable.getSortOrder().contains(column)) {
-                dataTable.getSortOrder().add(column);
-            }
+        Label badge = new Label("\u25BD");
+        badge.getStyleClass().add("filtered-header");
+        badge.setMaxHeight(Double.MAX_VALUE);
+        badge.setVisible(false);
+        column.setGraphic(badge);
+        column.setContextMenu(createColumnMenu(column, colName));
+        // Left click on the badge opens the same menu a right click shows
+        badge.setOnMouseClicked(e -> {
+            column.getContextMenu().show(badge, e.getScreenX(), e.getScreenY());
+            e.consume();
         });
+    }
 
-        MenuItem sortDesc = new MenuItem("Sort Z to A ▼");
-        sortDesc.setOnAction(e -> {
-            column.setSortType(TableColumn.SortType.DESCENDING);
-            if (!dataTable.getSortOrder().contains(column)) {
-                dataTable.getSortOrder().add(column);
-            }
-        });
+    private ContextMenu createColumnMenu(TableColumn<Map<String, String>, String> column, String colName) {
+        MenuItem sortAsc = new MenuItem("Sort A to Z");
+        sortAsc.setOnAction(e -> setSort(column, TableColumn.SortType.ASCENDING));
+
+        MenuItem sortDesc = new MenuItem("Sort Z to A");
+        sortDesc.setOnAction(e -> setSort(column, TableColumn.SortType.DESCENDING));
 
         MenuItem clearSort = new MenuItem("Clear Sort");
-        clearSort.setOnAction(e -> {
-            dataTable.getSortOrder().remove(column);
-        });
+        clearSort.setOnAction(e -> dataTable.getSortOrder().remove(column));
 
-        // Filter menu items
-        MenuItem clearFilter = new MenuItem("Clear Filter from [" + colName + "]");
+        MenuItem clearFilter = new MenuItem("Clear Filter from " + colName);
         clearFilter.setOnAction(e -> {
             filterRegistry.clearColumn(colName);
+            uniquePredicates.remove(colName);
             applyCombinedFilters();
-            updateTableColumns();
+            updateFilterBadges();
         });
 
-        // Unique values checklist
         CustomMenuItem uniqueValuesItem = createUniqueValueChecklist(colName);
-
-        // Advanced filters
         Menu advancedFilters = createAdvancedFiltersMenu(colName);
 
-        ContextMenu contextMenu = new ContextMenu(
-                sortAsc,
-                sortDesc,
-                clearSort,
+        return new ContextMenu(
+                sortAsc, sortDesc, clearSort,
                 new SeparatorMenuItem(),
                 clearFilter,
                 new SeparatorMenuItem(),
@@ -938,62 +965,52 @@ public class DataController {
                 new SeparatorMenuItem(),
                 advancedFilters
         );
+    }
 
-        column.getGraphic().setOnMouseClicked(e -> {
-            contextMenu.show(column.getGraphic(), e.getScreenX(), e.getScreenY());
-        });
+    private void setSort(TableColumn<Map<String, String>, String> column, TableColumn.SortType type) {
+        column.setSortType(type);
+        if (!dataTable.getSortOrder().contains(column)) {
+            dataTable.getSortOrder().add(column);
+        }
+    }
 
-        column.setContextMenu(contextMenu);
+    /** Shows the filter badge on every column that has a filter. No columns are rebuilt. */
+    private void updateFilterBadges() {
+        for (TableColumn<Map<String, String>, ?> column : dataTable.getColumns()) {
+            String key = keyOf(column);
+            boolean filtered = filterRegistry.hasFilter(key);
+            if (column.getGraphic() instanceof Label badge) {
+                badge.setVisible(filtered);
+                badge.setTooltip(filtered ? new Tooltip("Filter active. Click to change.") : null);
+            }
+        }
     }
 
     // ================================================================
-    // STATUS MESSAGE
+    // STATUS
     // ================================================================
 
     private void showStatusMessage(String message) {
-        if (rowStatusLabel != null) {
-            String currentText = rowStatusLabel.getText();
-            rowStatusLabel.setText(message);
-            new Thread(() -> {
-                try {
-                    Thread.sleep(3000);
-                } catch (InterruptedException e) {
-                    // ignore
-                }
-                Platform.runLater(() -> {
-                    if (rowStatusLabel != null && rowStatusLabel.getText().equals(message)) {
-                        rowStatusLabel.setText(currentText);
-                    }
-                });
-            }).start();
-        }
-        System.out.println("ℹ️ " + message);
+        if (statusLabel == null) return;
+        statusReset.stop();
+        statusLabel.setText(message);
+        statusReset.playFromStart();
+    }
+
+    private void setStatusText(String text) {
+        if (statusLabel == null) return;
+        statusLabel.setText(text);
     }
 
     // ================================================================
-    // HELPER METHODS
+    // HELPERS
     // ================================================================
-
-    @FXML
-    public void handleSheetChange() {
-        String selectedSheet = sheetSelector.getValue();
-        if (selectedSheet != null && !selectedSheet.equals(currentSheet)) {
-            loadSheet(selectedSheet);
-        }
-    }
-
-    @FXML
-    public void refreshData() {
-        if (currentSheet != null && multiSheetModel != null) {
-            masterData = FXCollections.observableArrayList();
-            loadSheet(currentSheet);
-        }
-    }
 
     private void autoSizeColumns() {
         Platform.runLater(() -> {
             final double MIN_COLUMN_WIDTH = 80.0;
             final double MAX_COLUMN_WIDTH = 300.0;
+            javafx.scene.text.Font font = javafx.scene.text.Font.font("System", 13);
 
             for (TableColumn<Map<String, String>, ?> column : dataTable.getColumns()) {
                 double maxContentWidth = 0;
@@ -1001,9 +1018,8 @@ public class DataController {
                 String headerText = column.getText();
                 if (headerText != null) {
                     javafx.scene.text.Text text = new javafx.scene.text.Text(headerText);
-                    text.setFont(javafx.scene.text.Font.font("System", 13));
-                    double headerWidth = text.getLayoutBounds().getWidth() + 20.0;
-                    maxContentWidth = Math.max(maxContentWidth, headerWidth);
+                    text.setFont(font);
+                    maxContentWidth = Math.max(maxContentWidth, text.getLayoutBounds().getWidth() + 20.0);
                 }
 
                 int rowCount = 0;
@@ -1012,9 +1028,8 @@ public class DataController {
                     Object cellValue = column.getCellData(row);
                     if (cellValue != null && !cellValue.toString().isEmpty()) {
                         javafx.scene.text.Text text = new javafx.scene.text.Text(cellValue.toString());
-                        text.setFont(javafx.scene.text.Font.font("System", 13));
-                        double cellWidth = text.getLayoutBounds().getWidth() + 25.0;
-                        maxContentWidth = Math.max(maxContentWidth, cellWidth);
+                        text.setFont(font);
+                        maxContentWidth = Math.max(maxContentWidth, text.getLayoutBounds().getWidth() + 25.0);
                     }
                 }
 
@@ -1035,15 +1050,39 @@ public class DataController {
     }
 
     private CustomMenuItem createUniqueValueChecklist(String colName) {
-        Set<String> uniqueValues = masterData.stream()
+        List<String> uniqueValues = new ArrayList<>(new TreeSet<>(masterData.stream()
                 .map(row -> row.getOrDefault(colName, ""))
-                .collect(Collectors.toCollection(TreeSet::new));
+                .toList()));
+
+        // One predicate per column, reused while the menu is rebuilt, so that
+        // "Clear Filter" and the badge always refer to the same registry key.
+        Set<String> checked = new HashSet<>();
+        Predicate<Map<String, String>> predicate = uniquePredicates.get(colName);
+        if (predicate == null) {
+            checked.addAll(uniqueValues);
+            predicate = row -> checked.contains(row.getOrDefault(colName, ""));
+            uniquePredicates.put(colName, predicate);
+            filterRegistry.addPredicate(colName, predicate);
+        } else {
+            for (String value : uniqueValues) {
+                if (predicate.test(Map.of(colName, value))) {
+                    checked.add(value);
+                }
+            }
+        }
 
         CheckListView<String> checkListView = new CheckListView<>(FXCollections.observableArrayList(uniqueValues));
         checkListView.setPrefHeight(200);
+        if (checked.size() == uniqueValues.size()) {
+            checkListView.getCheckModel().checkAll();
+        } else {
+            for (String value : checked) {
+                checkListView.getCheckModel().check(value);
+            }
+        }
 
-        CheckBox selectAll = new CheckBox("(Select All)");
-        selectAll.setSelected(true);
+        CheckBox selectAll = new CheckBox("Select All");
+        selectAll.setSelected(checked.size() == uniqueValues.size());
         selectAll.setOnAction(e -> {
             if (selectAll.isSelected()) {
                 checkListView.getCheckModel().checkAll();
@@ -1052,15 +1091,14 @@ public class DataController {
             }
         });
 
-        checkListView.getCheckModel().checkAll();
         checkListView.getCheckModel().getCheckedItems().addListener((ListChangeListener<String>) c -> {
-            List<String> checked = checkListView.getCheckModel().getCheckedItems();
-            selectAll.setSelected(checked.size() == uniqueValues.size());
+            List<String> nowChecked = checkListView.getCheckModel().getCheckedItems();
+            selectAll.setSelected(nowChecked.size() == uniqueValues.size());
 
-            filterRegistry.setPredicates(colName + "_unique",
-                    List.of(row -> checked.contains(row.getOrDefault(colName, ""))));
+            checked.clear();
+            checked.addAll(nowChecked);
             applyCombinedFilters();
-            updateTableColumns();
+            updateFilterBadges();
         });
 
         VBox vbox = new VBox(5, selectAll, checkListView);
@@ -1082,21 +1120,21 @@ public class DataController {
 
         if (isNumeric) {
             menu.getItems().addAll(
-                    createFilterDialogItem(colName, "Greater Than...",
+                    createFilterDialogItem(colName, "Greater Than",
                             val -> row -> tryParseDouble(row.get(colName)) > tryParseDouble(val)),
-                    createFilterDialogItem(colName, "Less Than...",
+                    createFilterDialogItem(colName, "Less Than",
                             val -> row -> tryParseDouble(row.get(colName)) < tryParseDouble(val)),
                     createBetweenFilterItem(colName)
             );
         } else {
             menu.getItems().addAll(
-                    createFilterDialogItem(colName, "Equals...",
+                    createFilterDialogItem(colName, "Equals",
                             val -> row -> row.getOrDefault(colName, "").equalsIgnoreCase(val)),
-                    createFilterDialogItem(colName, "Contains...",
+                    createFilterDialogItem(colName, "Contains",
                             val -> row -> row.getOrDefault(colName, "").toLowerCase().contains(val.toLowerCase())),
-                    createFilterDialogItem(colName, "Begins With...",
+                    createFilterDialogItem(colName, "Begins With",
                             val -> row -> row.getOrDefault(colName, "").toLowerCase().startsWith(val.toLowerCase())),
-                    createFilterDialogItem(colName, "Ends With...",
+                    createFilterDialogItem(colName, "Ends With",
                             val -> row -> row.getOrDefault(colName, "").toLowerCase().endsWith(val.toLowerCase()))
             );
         }
@@ -1108,43 +1146,40 @@ public class DataController {
                                             java.util.function.Function<String, Predicate<Map<String, String>>> predicateFactory) {
         MenuItem item = new MenuItem(label);
         item.setOnAction(e -> {
-            String result = showInputDialog(label, "Enter criteria for " + colName + ":");
-            if (result != null) {
-                filterRegistry.addPredicate(colName, predicateFactory.apply(result));
+            Optional<String> result = Ui.askText(Ui.ownerOf(dataTable), label,
+                    "Enter criteria for " + colName, "");
+            if (result.isPresent() && !result.get().trim().isEmpty()) {
+                filterRegistry.addPredicate(colName, predicateFactory.apply(result.get().trim()));
                 applyCombinedFilters();
-                updateTableColumns();
+                updateFilterBadges();
             }
         });
         return item;
     }
 
     private MenuItem createBetweenFilterItem(String colName) {
-        MenuItem item = new MenuItem("Between...");
+        MenuItem item = new MenuItem("Between");
         item.setOnAction(e -> {
-            String min = showInputDialog("Between", "Enter Minimum:");
-            String max = showInputDialog("Between", "Enter Maximum:");
-            if (min != null && max != null) {
-                filterRegistry.addPredicate(colName, row -> {
-                    double val = tryParseDouble(row.get(colName));
-                    return val >= tryParseDouble(min) && val <= tryParseDouble(max);
-                });
-                applyCombinedFilters();
-                updateTableColumns();
-            }
+            Optional<String> min = Ui.askText(Ui.ownerOf(dataTable), "Between", "Enter the minimum for " + colName, "");
+            if (min.isEmpty()) return;
+            Optional<String> max = Ui.askText(Ui.ownerOf(dataTable), "Between", "Enter the maximum for " + colName, "");
+            if (max.isEmpty()) return;
+            filterRegistry.addPredicate(colName, row -> {
+                double val = tryParseDouble(row.get(colName));
+                return val >= tryParseDouble(min.get()) && val <= tryParseDouble(max.get());
+            });
+            applyCombinedFilters();
+            updateFilterBadges();
         });
         return item;
     }
 
-    private String showInputDialog(String title, String header) {
-        TextInputDialog dialog = new TextInputDialog();
-        dialog.setTitle(title);
-        dialog.setHeaderText(header);
-        return dialog.showAndWait().orElse(null);
-    }
-
     private double tryParseDouble(String val) {
-        try { return Double.parseDouble(val); }
-        catch (Exception e) { return 0; }
+        try {
+            return Double.parseDouble(val);
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     private void applyGlobalFilters() {
@@ -1152,20 +1187,29 @@ public class DataController {
 
         LocalDate start = startDatePicker.getValue();
         LocalDate end = endDatePicker.getValue();
-        String searchText = searchField.getText().toLowerCase();
+        String searchText = searchField.getText() == null ? "" : searchField.getText().trim().toLowerCase();
 
         List<Predicate<Map<String, String>>> globals = new ArrayList<>();
+        String note = "";
 
-        if (start != null || end != null) {
-            globals.add(row -> checkDateRange(row, start, end));
+        if (start != null && end != null && start.isAfter(end)) {
+            note = "Start date is after end date. Date filter ignored.";
+        } else if (start != null || end != null) {
+            // Every column is checked for a parsable date. Rows with no date are kept.
+            globals.add(row -> !hasDate(row) || checkDateRange(row, start, end));
+            note = "Date filter reads any column formatted as a date.";
         }
 
         if (!searchText.isEmpty()) {
-            globals.add(row -> row.values().stream().anyMatch(v -> v.toLowerCase().contains(searchText)));
+            globals.add(row -> row.entrySet().stream()
+                    .filter(entry -> !ROW_ID_KEY.equals(entry.getKey()))
+                    .anyMatch(entry -> entry.getValue() != null && entry.getValue().toLowerCase().contains(searchText)));
         }
 
         filterRegistry.setPredicates("__global__", globals);
         applyCombinedFilters();
+        statusBaseline = note;
+        setStatusText(note);
     }
 
     private void applyCombinedFilters() {
@@ -1175,16 +1219,25 @@ public class DataController {
         }
     }
 
+    private boolean hasDate(Map<String, String> row) {
+        for (Map.Entry<String, String> entry : row.entrySet()) {
+            if (ROW_ID_KEY.equals(entry.getKey())) continue;
+            if (entry.getValue() != null && parseDate(entry.getValue()) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean checkDateRange(Map<String, String> row, LocalDate start, LocalDate end) {
-        for (String val : row.values()) {
-            try {
-                LocalDate date = parseDate(val);
-                if (date != null) {
-                    if (start != null && date.isBefore(start)) return false;
-                    if (end != null && date.isAfter(end)) return false;
-                    return true;
-                }
-            } catch (Exception ignored) {}
+        for (Map.Entry<String, String> entry : row.entrySet()) {
+            if (ROW_ID_KEY.equals(entry.getKey()) || entry.getValue() == null) continue;
+            LocalDate date = parseDate(entry.getValue());
+            if (date != null) {
+                if (start != null && date.isBefore(start)) return false;
+                if (end != null && date.isAfter(end)) return false;
+                return true;
+            }
         }
         return false;
     }
@@ -1192,7 +1245,7 @@ public class DataController {
     private LocalDate parseDate(String val) {
         List<DateTimeFormatter> formatters = List.of(
                 DateTimeFormatter.ISO_LOCAL_DATE,
-                DateTimeFormatter.ofPattern("M/d/yyyy"),
+                DateTimeFormatter.ofPattern("d/M/yyyy"),
                 DateTimeFormatter.ofPattern("dd/MM/yyyy"),
                 DateTimeFormatter.ofPattern("yyyy-MM-dd")
         );
@@ -1200,70 +1253,34 @@ public class DataController {
         for (DateTimeFormatter fmt : formatters) {
             try {
                 return LocalDate.parse(val, fmt);
-            } catch (DateTimeParseException ignored) {}
+            } catch (DateTimeParseException ignored) {
+            }
         }
         return null;
     }
 
     private void updateMetadataLabels() {
         int rows = (filteredData != null) ? filteredData.size() : 0;
-        int cols = columnSelector.getCheckModel().getCheckedItems().size();
+        int total = masterData.size();
+        int cols = dataTable.getColumns().size();
 
-        rowCountLabel.setText(rows + " rows loaded");
-        colCountLabel.setText(cols + " columns selected");
+        rowCountLabel.setText(rows + (rows == 1 ? " row" : " rows"));
+        colCountLabel.setText(cols + (cols == 1 ? " column" : " columns"));
 
-        if (bottomRowCountLabel != null) {
-            bottomRowCountLabel.setText(rows + " rows");
+        if (sheetStatusLabel != null && currentSheet != null) {
+            sheetStatusLabel.setText("Sheet " + currentSheet);
         }
-        if (bottomColCountLabel != null) {
-            bottomColCountLabel.setText(cols + " columns");
+        if (rowStatusLabel != null) {
+            rowStatusLabel.setText(rows == total
+                    ? total + (total == 1 ? " row" : " rows")
+                    : "Showing " + rows + " of " + total + " rows");
         }
-    }
-
-    private void updateSaveStatus(String text, String color) {
-        if (saveStatusLabel != null) {
-            saveStatusLabel.setText(text);
-            saveStatusLabel.setStyle("-fx-text-fill: " + color + "; -fx-font-size: 11px; -fx-font-weight: bold;");
+        if (colStatusLabel != null) {
+            colStatusLabel.setText(cols + " of " + columnSelector.getItems().size() + " columns shown");
         }
+
+        footerRowCount.set(rows + (rows == 1 ? " row" : " rows"));
+        footerColumnCount.set(cols + (cols == 1 ? " column" : " columns"));
     }
 
-    private String sanitizeTableName(String name) {
-        return name.trim().replaceAll("[^a-zA-Z0-9_]", "_").replaceAll("_+", "_");
-    }
-
-    private String sanitizeColumnName(String name) {
-        return name.trim().replaceAll("[^a-zA-Z0-9_]", "_").replaceAll("_+", "_");
-    }
-
-    private void showError(String title, String content) {
-        Alert alert = new Alert(Alert.AlertType.ERROR);
-        alert.setTitle(title);
-        alert.setHeaderText(null);
-        alert.setContentText(content);
-        alert.showAndWait();
-    }
-
-    private <S> void setupAlternatingRows(TableView<S> table) {
-        table.setRowFactory(tv -> new TableRow<S>() {
-            @Override
-            protected void updateItem(S item, boolean empty) {
-                super.updateItem(item, empty);
-                if (item == null || empty) {
-                    setStyle("");
-                } else if (getIndex() % 2 == 0) {
-                    setStyle("-fx-background-color: white;");
-                } else {
-                    setStyle("-fx-background-color: #f9f9f9;");
-                }
-            }
-        });
-    }
-
-    @FXML
-    public void handleRefreshData() {
-        refreshData();
-        modifiedRowIds.clear();
-        if (saveStatusLabel != null) saveStatusLabel.setText("");
-        dataTable.refresh();
-    }
 }

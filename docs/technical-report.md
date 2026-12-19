@@ -44,6 +44,8 @@ Consequential actions need a human in the loop. The guidelines for human and AI 
 The application follows the model, view, controller pattern with FXML views and one shared stylesheet. A `MultiSheetModel` holds the imported sheets and a `FilterStateRegistry` remembers the filters per sheet. Controllers own one window each and the services do the work. Long operations run on background threads through a `BackgroundExecutor`, and inputs are disabled while a task runs so the window never freezes on a large sheet.
 
 :::wide
+![Views call controllers, controllers use the model and the services, and every read or write reaches SQLite through the DatabaseManager. The language model runs locally and sends SQL through the write gate.](figures/amt-architecture.png){w=170}
+
 | Layer | Main classes | Responsibility |
 |---|---|---|
 | Views | Ten FXML files under `src/main/resources` | Main table, AI chat, dashboard, charts, four tool windows and the drill down |
@@ -94,6 +96,10 @@ The model's own marker is never trusted. The prompt asks it to answer a write re
 | `ALTER`, `DROP`, `CREATE`, `ATTACH`, `DETACH` | Write | Rows previewed, waits for a confirmation |
 | `WITH ... UPDATE` or `WITH ... DELETE` | Write | Same as a plain write |
 | Anything the list does not name | Read | Runs at once, recorded as a limit |
+
+:::wide
+![The SQL text decides between a read and a write. A write previews its rows and waits for a confirmation word before it executes, and a failed statement gets one repair round.](figures/amt-gate.png){w=170}
+:::
 
 A write never runs at once. The application previews the affected rows and waits. The next user message is checked for a confirmation, and only then does the statement execute. The acceptance test is deliberately loose. Any message that contains yes, confirm, apply, proceed, do it, go ahead, ok, sure or yeah counts, and a message that reads as a cancellation releases the pending statement. That keeps a non technical user from having to type an exact phrase, and it is the one place where the gate is weaker than the README suggests.
 

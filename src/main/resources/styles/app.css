@@ -65,6 +65,10 @@
 .num {
     -fx-alignment: CENTER-RIGHT;
 }
+/* Rows that open a detail window on double-click or Enter */
+.drill-table .table-row-cell {
+    -fx-cursor: hand;
+}
 .centered {
     -fx-alignment: CENTER;
 }

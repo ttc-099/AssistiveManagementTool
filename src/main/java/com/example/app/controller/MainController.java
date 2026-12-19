@@ -55,6 +55,7 @@ public class MainController {
     @FXML
     public void initialize() {
         chartViewController.setDataController(dataViewController);
+        chartViewController.setDashboardController(dashboardViewController);
         dashboardViewController.setChartController(chartViewController);
         aiChatViewController.setDataController(dataViewController);
 

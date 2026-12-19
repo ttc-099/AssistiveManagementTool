@@ -1,6 +1,7 @@
 package com.example.app.util;
 
 import javafx.fxml.FXMLLoader;
+import javafx.scene.Node;
 import javafx.scene.Parent;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
@@ -42,12 +43,12 @@ public final class Ui {
         }
     }
 
-    /** The window that owns the given control, or null when the control is not shown. */
-    public static Window ownerOf(Control control) {
-        if (control == null || control.getScene() == null) {
+    /** The window that owns the given node, or null when the node is not shown. */
+    public static Window ownerOf(Node node) {
+        if (node == null || node.getScene() == null) {
             return null;
         }
-        return control.getScene().getWindow();
+        return node.getScene().getWindow();
     }
 
     /** The most recently focused showing stage, or null. */
@@ -115,6 +116,15 @@ public final class Ui {
     }
 
     public static Parent load(String resource) throws IOException {
-        return loader(resource).load();
+        FXMLLoader loader = loader(resource);
+        Parent root = loader.load();
+        // The controller travels with the root so callers can configure it after loading
+        root.setUserData(loader.getController());
+        return root;
+    }
+
+    /** The controller of a view loaded with {@link #load(String)}. */
+    public static <T> T lastController(Parent view, Class<T> type) {
+        return type.isInstance(view.getUserData()) ? type.cast(view.getUserData()) : null;
     }
 }

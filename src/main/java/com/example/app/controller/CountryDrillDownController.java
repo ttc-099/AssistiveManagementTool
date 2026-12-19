@@ -2,83 +2,82 @@ package com.example.app.controller;
 
 import com.example.app.service.addTools.countries.CountryAnalyserService.CourseBreakdown;
 import com.example.app.service.addTools.countries.CountryAnalyserService.CourseCount;
+import javafx.beans.property.SimpleIntegerProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
-import javafx.collections.ObservableList;
 import javafx.fxml.FXML;
 import javafx.scene.control.*;
 import javafx.stage.Stage;
 
+/** Course breakdown for one country, opened from the Country Analyser tables. */
 public class CountryDrillDownController {
 
     @FXML private Label titleLabel;
     @FXML private Label summaryLabel;
-    @FXML private Label totalStudentsLabel;
-    @FXML private TableView<CourseCount> courseTable;
-    @FXML private TableColumn<CourseCount, String> rankCol;
-    @FXML private TableColumn<CourseCount, String> courseCodeCol;
-    @FXML private TableColumn<CourseCount, String> courseNameCol;
-    @FXML private TableColumn<CourseCount, String> intakeCol;
-    @FXML private TableColumn<CourseCount, String> applicationsCol;
-    @FXML private TableColumn<CourseCount, String> offersCol;
-    @FXML private TableColumn<CourseCount, String> acceptsCol;
-    @FXML private TableColumn<CourseCount, String> countCol;
-
     @FXML private Label totalApplicationsLabel;
     @FXML private Label totalOffersLabel;
     @FXML private Label totalAcceptsLabel;
-
-    private CourseBreakdown breakdown;
+    @FXML private TableView<CourseCount> courseTable;
+    @FXML private TableColumn<CourseCount, Number> rankCol;
+    @FXML private TableColumn<CourseCount, String> courseCodeCol;
+    @FXML private TableColumn<CourseCount, String> courseNameCol;
+    @FXML private TableColumn<CourseCount, String> intakeCol;
+    @FXML private TableColumn<CourseCount, Number> applicationsCol;
+    @FXML private TableColumn<CourseCount, Number> offersCol;
+    @FXML private TableColumn<CourseCount, Number> acceptsCol;
 
     @FXML
     public void initialize() {
-        rankCol.setCellValueFactory(cellData ->
-                new SimpleStringProperty(String.valueOf(courseTable.getItems().indexOf(cellData.getValue()) + 1)));
-        courseCodeCol.setCellValueFactory(cellData ->
-                new SimpleStringProperty(cellData.getValue().getCourseCode()));
-        courseNameCol.setCellValueFactory(cellData ->
-                new SimpleStringProperty(cellData.getValue().getCourseName() != null ? cellData.getValue().getCourseName() : ""));
-        intakeCol.setCellValueFactory(cellData ->
-                new SimpleStringProperty(cellData.getValue().getIntake()));
-        applicationsCol.setCellValueFactory(cellData ->
-                new SimpleStringProperty(String.valueOf(cellData.getValue().getApplications())));
-        offersCol.setCellValueFactory(cellData ->
-                new SimpleStringProperty(String.valueOf(cellData.getValue().getOffers())));
-        acceptsCol.setCellValueFactory(cellData ->
-                new SimpleStringProperty(String.valueOf(cellData.getValue().getAccepts())));
-        countCol.setCellValueFactory(cellData ->
-                new SimpleStringProperty(String.valueOf(cellData.getValue().getCount())));
+        rankCol.setCellValueFactory(c -> new SimpleIntegerProperty(0));
+        rankCol.setCellFactory(col -> new TableCell<>() {
+            @Override
+            protected void updateItem(Number item, boolean empty) {
+                super.updateItem(item, empty);
+                setText(empty || getTableRow() == null || getTableRow().getItem() == null ? null
+                        : String.valueOf(getIndex() + 1));
+            }
+        });
+        rankCol.setSortable(false);
+        courseCodeCol.setCellValueFactory(c -> text(c.getValue() == null ? null : c.getValue().getCourseCode()));
+        courseNameCol.setCellValueFactory(c -> text(c.getValue() == null ? null : c.getValue().getCourseName()));
+        intakeCol.setCellValueFactory(c -> text(c.getValue() == null ? null : c.getValue().getIntake()));
+        applicationsCol.setCellValueFactory(c -> new SimpleIntegerProperty(
+                c.getValue() == null ? 0 : c.getValue().getApplications()));
+        offersCol.setCellValueFactory(c -> new SimpleIntegerProperty(
+                c.getValue() == null ? 0 : c.getValue().getOffers()));
+        acceptsCol.setCellValueFactory(c -> new SimpleIntegerProperty(
+                c.getValue() == null ? 0 : c.getValue().getAccepts()));
 
-        courseTable.setPlaceholder(new Label("No course data available for this country."));
+        applicationsCol.setSortType(TableColumn.SortType.DESCENDING);
+        courseTable.getSortOrder().add(applicationsCol);
+        courseTable.setPlaceholder(new Label("No course data for this country."));
+    }
+
+    private static SimpleStringProperty text(String value) {
+        return new SimpleStringProperty(value == null ? "" : value);
     }
 
     public void setBreakdown(CourseBreakdown breakdown) {
-        this.breakdown = breakdown;
+        if (breakdown == null) return;
 
-        titleLabel.setText("🌍 " + breakdown.getCountry() + " - " + breakdown.getSheetName());
-        summaryLabel.setText("Students from " + breakdown.getCountry() + " in " + breakdown.getSheetName());
+        titleLabel.setText(breakdown.getCountry() + " in " + breakdown.getSheetName());
+        summaryLabel.setText("Applicants from " + breakdown.getCountry() + " by course"
+                + (breakdown.getIntakes().isEmpty() ? "" : ", intake " + breakdown.getIntakeDisplay()) + ".");
+        courseTable.getItems().setAll(FXCollections.observableArrayList(breakdown.getCourseCounts()));
+        courseTable.sort();
 
-        ObservableList<CourseCount> courseData = FXCollections.observableArrayList();
-        courseData.addAll(breakdown.getCourseCounts());
-        courseTable.setItems(courseData);
+        totalApplicationsLabel.setText(String.valueOf(breakdown.getTotalStudents()));
+        totalOffersLabel.setText(String.valueOf(breakdown.getTotalOffers()));
+        totalAcceptsLabel.setText(String.valueOf(breakdown.getTotalAccepts()));
 
-        // Update summary labels
-        totalStudentsLabel.setText("Total Students: " + breakdown.getTotalStudents());
-        totalApplicationsLabel.setText("📝 Applications: " + breakdown.getTotalStudents());
-        totalOffersLabel.setText("✅ Offers: " + breakdown.getTotalOffers());
-        totalAcceptsLabel.setText("🎯 Acceptances: " + breakdown.getTotalAccepts());
-
-        // Hide Intake column for UGPG data
-        if (!breakdown.getSheetName().equals("FY data")) {
-            intakeCol.setVisible(false);
-        } else {
-            intakeCol.setVisible(true);
-        }
+        // Only the FY data sheet records an intake per course
+        intakeCol.setVisible("FY data".equals(breakdown.getSheetName()));
     }
 
     @FXML
     private void handleClose() {
-        Stage stage = (Stage) titleLabel.getScene().getWindow();
-        stage.close();
+        if (titleLabel.getScene() != null && titleLabel.getScene().getWindow() instanceof Stage stage) {
+            stage.close();
+        }
     }
 }

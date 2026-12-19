@@ -1,17 +1,24 @@
 # AssistiveManagementTool
 
-**Excel-Style Data Analytics & AI Dashboard** — a JavaFX desktop application that turns admissions spreadsheets into a queryable SQLite database and puts a fully **offline AI assistant** on top of them.
+AssistiveManagementTool is a JavaFX desktop app for a university admissions office. It loads an Excel workbook into a SQLite database, and an offline AI assistant then answers questions about the rows in plain English and runs the SQL it writes. The model runs inside the app on your own machine, so nothing is sent to a cloud service and no API key is needed.
 
-Built for university admissions operations: import any Excel workbook, analyse applicant data by country/region, clean messy columns, and auto-generate weekly PowerPoint reports.
+## Start here
 
-## Features
+| | |
+|---|---|
+| Download | [AssistiveManagementTool-Setup-v1.0.0.zip](https://github.com/ttc-099/AssistiveManagementTool/releases/download/v1.0.0/AssistiveManagementTool-Setup-v1.0.0.zip), about 60 MB, unzip and run |
+| In one line | An offline AI assistant over your admissions spreadsheets, with every data change held behind your confirmation |
+| Built with | Java 21, JavaFX 21, Apache POI, SQLite and llama.cpp with Qwen2.5-1.5B-Instruct |
 
-- **Excel → SQLite pipeline** — multi-sheet import (Apache POI), automatic table creation, schema tracking
-- **Offline AI chat agent** — Qwen2.5-1.5B-Instruct running fully in-process via llama.cpp (no internet, no API keys). Ask questions in plain English; the agent writes and runs the SQL for you
-- **Human-in-the-loop safety** — SELECT queries run freely; any UPDATE/INSERT/DELETE is detected by the application (never trusted to the model) and gated behind an explicit confirmation with a preview of the affected rows
-- **AI data cleaning** — batch-clean columns (names, countries, phone numbers, NRIC, addresses, emails) with change logs and stop control
-- **Country / Region analytics** — analysers, drill-downs, and bulk region assignment tools
-- **Chart dashboard + PowerPoint export** — pivot-driven charts exported straight into .pptx reports
+## What it does
+
+1. Import the workbook. The app opens `.xlsx`, `.xls` and `.csv` files. Sheets named `FY data` and `UGPG data` are read when they exist, and any other workbook has all of its visible sheets imported. Each sheet becomes its own SQLite table.
+2. Ask the agent a question in plain English. Qwen2.5-1.5B-Instruct writes the SQL and the app runs it on SQLite. The AI Review tab shows the rows.
+3. Gate every change behind a confirmation. The app inspects the SQL statement itself and ignores the model's own marker. An UPDATE, INSERT, DELETE or any other write statement shows a preview of the affected rows first, and it only runs after you type "Yes, apply changes". A write that the question never asked for is refused.
+4. Clean a column in batches. Pick a column and the app detects its type from the header, then the model rewrites each value to a consistent form for names, countries, phone numbers, NRIC, addresses and emails. Every change is logged with its original and cleaned value, and the Stop button ends the run part way through.
+5. Analyse by country and region. The Country Analyser ranks countries by application count in the `FY data` and `UGPG data` sheets, and a double-click on a country breaks it down by course with offers and acceptances. The Region Analyser compares two application years across Foundation and UGPG programmes. Both tools export their reports to Excel.
+6. Add a Region column to many workbooks at once. The Region Mass Adder fills it from a country-to-region mapping and exports the modified files.
+7. Export charts to PowerPoint. Add a pivot table, bar chart or pie chart to the Dashboard, then export the dashboard to a `.pptx` file with one slide per item.
 
 <!-- ## The screens -->
 
@@ -25,22 +32,22 @@ Built for university admissions operations: import any Excel workbook, analyse a
 
 [![Download](https://img.shields.io/badge/%E2%AC%87%20Download-Setup_v1.0.0-2ea44f?style=for-the-badge)](https://github.com/ttc-099/AssistiveManagementTool/releases/download/v1.0.0/AssistiveManagementTool-Setup-v1.0.0.zip)
 
-Click the button — that's the whole install. Then:
+The button downloads the Setup zip for v1.0.0. From there the install takes three steps.
 
-1. **Unzip** the folder (Windows: right-click → Extract All)
-2. **Windows:** double-click `START-WINDOWS.bat` · **macOS/Linux:** run `bash start-mac-linux.sh`
-3. The first launch automatically downloads the AI model (**~1 GB, one time only**) with a progress bar, then starts the app
+1. Unzip the folder. On Windows, right-click it and choose Extract All.
+2. On Windows, double-click `START-WINDOWS.bat`. On macOS or Linux, run `bash start-mac-linux.sh`.
+3. The first launch downloads the AI model, about 1 GB, once only, and shows a progress bar. The app then starts.
 
-Only requirement: **Java 21+** ([Adoptium Temurin](https://adoptium.net), free). The app itself is ~60 MB; the model streams from Hugging Face's CDN so you never handle it manually.
+The only requirement is Java 21 or newer. [Adoptium Temurin](https://adoptium.net) is free. The Setup zip is about 60 MB. The launcher fetches the model from Hugging Face's CDN, so you do not download it by hand.
 
 ### Offline / manual install
 
-Prefer to download everything yourself, or installing on a machine without internet at setup time? Grab both files from the [latest release](https://github.com/ttc-099/AssistiveManagementTool/releases/latest):
+To set up a machine that has no internet at install time, download both files yourself from the [latest release](https://github.com/ttc-099/AssistiveManagementTool/releases/latest).
 
-- `AssistiveManagementTool-v1.0.0.jar` (the app, ~65 MB, self-contained for Windows / macOS / Linux)
-- `Qwen2.5-1.5B-Instruct-Q4_K_M.gguf` (the AI model, ~1.0 GB)
+- `AssistiveManagementTool-v1.0.0.jar`, the app, about 65 MB, self-contained for Windows, macOS and Linux
+- `Qwen2.5-1.5B-Instruct-Q4_K_M.gguf`, the AI model, about 1 GB
 
-Put the model in an `app_models/` folder next to the jar:
+Put the model in an `app_models/` folder next to the jar.
 
 ```
 your-folder/
@@ -49,26 +56,26 @@ your-folder/
     └── Qwen2.5-1.5B-Instruct-Q4_K_M.gguf
 ```
 
-Then run:
+Then run the jar.
 
 ```
 java -jar AssistiveManagementTool-v1.0.0.jar
 ```
 
-The model loads in the background on first launch — the AI tab shows **Online** when it's ready.
+The model loads in the background on the first launch. The AI Review tab shows Online when it is ready.
 
 ## Build from source
 
 ```
 mvn package
-java -cp target/dynamic-pptx-exporter-1.0-SNAPSHOT.jar com.example.app.MainApp
+java -jar target/dynamic-pptx-exporter-1.0-SNAPSHOT.jar
 ```
 
-Requires JDK 21. The build produces a single shaded jar bundling JavaFX natives for Windows, macOS and Linux.
+You need JDK 21. The build produces a single jar that bundles every dependency together with the JavaFX natives for Windows, macOS and Linux.
 
 ## Verifying the AI pipeline
 
-A headless smoke test loads the real model, imports a synthetic workbook, runs a natural-language query, checks the update-confirmation gate, and cleans a messy address column end-to-end:
+A headless smoke test runs the data and AI pipeline without opening the window. It loads the real model and imports a synthetic workbook into SQLite. A plain-English question has to produce and run SQL. An update request has to wait for confirmation, and a messy five-row address column has to come out clean with every row still in place. Run it from the repository root with the model file in `app_models/`. Each of the eight checks prints a PASS or FAIL line, and the process exits with code 0 when all of them pass.
 
 ```
 mvn test-compile
@@ -77,4 +84,8 @@ java -cp target/dynamic-pptx-exporter-1.0-SNAPSHOT.jar:target/test-classes com.e
 
 ## Tech stack
 
-Java 21 · JavaFX 21 · Apache POI · SQLite · llama.cpp (de.kherud/llama) · LangChain4j · Jackson
+Java 21 and JavaFX 21 for the desktop interface, Apache POI for the Excel and PowerPoint files, sqlite-jdbc for the database and the de.kherud llama bindings for llama.cpp. The pom also declares LangChain4j and Jackson, and Jackson parses the model's JSON replies.
+
+## Honest limits
+
+The model has 1.5 billion parameters. It is small, and it sometimes emits the wrong marker, so the app inspects the SQL statement itself and never trusts the model's CONFIRM_UPDATE label. When a query fails, the model gets one repair round with the error message and the list of valid tables, and a second failure returns the error to you. Dashboard charts reach PowerPoint as PNG snapshots. They are not editable chart objects in the file. This page has no screenshots yet, because the desktop captures have not been taken.

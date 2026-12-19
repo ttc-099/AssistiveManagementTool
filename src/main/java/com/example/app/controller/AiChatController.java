@@ -1,383 +1,188 @@
 package com.example.app.controller;
 
+import com.example.app.db.DatabaseSetupService;
 import com.example.app.service.aiUsages.QwenAgentService;
+import com.example.app.util.Ui;
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
 import javafx.application.Platform;
-import javafx.collections.FXCollections;
-import javafx.collections.ObservableList;
+import javafx.beans.binding.Bindings;
+import javafx.beans.binding.BooleanBinding;
+import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.SimpleBooleanProperty;
+import javafx.concurrent.Task;
 import javafx.fxml.FXML;
-import javafx.fxml.Initializable;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.*;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
+import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.HBox;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
+import javafx.util.Duration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import java.net.URL;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-public class AiChatController implements Initializable {
+/**
+ * AI Review tab. Questions go to the local model, which writes SQL that runs
+ * against the SQLite copy of the workbook. Cleaning works on rows that carry a
+ * _row_id and writes every change back to SQLite through DataController.
+ */
+public class AiChatController {
 
+    private static final Logger logger = LoggerFactory.getLogger(AiChatController.class);
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm");
+    private static final int MAX_LISTED_CHANGES = 20;
+    private static final int MAX_TABLE_ROWS_SHOWN = 10;
+    private static final List<String> STARTER_PROMPTS = List.of(
+            "How many rows are in this sheet?",
+            "Count the applications by country",
+            "Show the first 10 rows");
+
+    @FXML private VBox aiChatViewRoot;
     @FXML private Label modelStatusLabel;
+    @FXML private ScrollPane chatScrollPane;
     @FXML private VBox chatContainer;
-    @FXML private Button cleanDataBtn;
-    @FXML private Button cleanColumnBtn;
-    @FXML private Button terminateBtn;        // ← NEW
-    @FXML private Label tokenCountLabel;
-    @FXML private ProgressBar aiProgressBar;
-    @FXML private Label aiStatusLabel;
+    @FXML private TextField chatInput;
+    @FXML private Button sendChatBtn;
     @FXML private Button clearChatBtn;
     @FXML private ComboBox<String> columnSelector;
     @FXML private ComboBox<Integer> batchSizeSelector;
     @FXML private Label columnTypeLabel;
+    @FXML private Button cleanColumnBtn;
+    @FXML private Button cleanDataBtn;
+    @FXML private Button terminateBtn;
+    @FXML private ProgressBar aiProgressBar;
+    @FXML private Label aiStatusLabel;
 
-    // ===== CHAT INPUT (natural-language → SQL agent) =====
-    @FXML private javafx.scene.control.TextField chatInput;
-    @FXML private Button sendChatBtn;
-
-    // shared singleton: ONE model in RAM, loaded async — never construct per-controller
     private final QwenAgentService qwenService = QwenAgentService.getInstance();
-    private int tokenCount = 0;
-    private boolean isProcessing = false;
     private DataController dataController;
 
-    // ===== TERMINATE CONTROL =====
-    private AtomicBoolean stopRequested = new AtomicBoolean(false);
-    private CompletableFuture<QwenAgentService.CleanColumnResult> currentFuture = null;
+    /** True while a question or a cleaning run is in progress. */
+    private final BooleanProperty busy = new SimpleBooleanProperty(false);
+    /** True while a cleaning run that can be stopped is in progress. */
+    private final BooleanProperty cleaning = new SimpleBooleanProperty(false);
+    private final BooleanProperty stopping = new SimpleBooleanProperty(false);
+    private final BooleanProperty modelReady = new SimpleBooleanProperty(false);
+    private final BooleanProperty hasData = new SimpleBooleanProperty(false);
 
-    // Inner class for chat messages
-    public static class ChatMessage {
-        private final String sender;
-        private final String content;
-        private final LocalDateTime timestamp;
+    private final AtomicBoolean stopRequested = new AtomicBoolean(false);
+    private Timeline modelPoll;
+    private boolean startersShown;
 
-        public ChatMessage(String sender, String content) {
-            this.sender = sender;
-            this.content = content;
-            this.timestamp = LocalDateTime.now();
-        }
+    // ===== INITIALIZATION =====
 
-        public String getSender() { return sender; }
-        public String getContent() { return content; }
-        public LocalDateTime getTimestamp() { return timestamp; }
-    }
+    @FXML
+    public void initialize() {
+        batchSizeSelector.getItems().setAll(5, 10, 20, 50);
+        batchSizeSelector.getSelectionModel().select(Integer.valueOf(20));
 
-    @Override
-    public void initialize(URL location, ResourceBundle resources) {
-        setupUI();
-        updateModelStatus();
-        loadModelInBackground();
+        BooleanBinding notReady = Bindings.or(Bindings.not(modelReady), Bindings.not(hasData));
+        BooleanBinding cannotClean = Bindings.or(notReady, busy);
+        cleanColumnBtn.disableProperty().bind(cannotClean);
+        cleanDataBtn.disableProperty().bind(cannotClean);
+        sendChatBtn.disableProperty().bind(Bindings.or(notReady, busy));
+        chatInput.disableProperty().bind(busy);
+        columnSelector.disableProperty().bind(busy);
+        batchSizeSelector.disableProperty().bind(busy);
+        clearChatBtn.disableProperty().bind(busy);
 
-        // Set default batch size
-        batchSizeSelector.getSelectionModel().select(2); // 20
+        terminateBtn.visibleProperty().bind(cleaning);
+        terminateBtn.managedProperty().bind(cleaning);
+        terminateBtn.disableProperty().bind(stopping);
+        aiProgressBar.visibleProperty().bind(busy);
+        aiProgressBar.managedProperty().bind(busy);
 
-        // Column selector listener
+        cleanColumnBtn.setTooltip(new Tooltip("Rewrites every value of the column to one consistent form."));
+        cleanDataBtn.setTooltip(new Tooltip(
+                "Asks the model about each visible row, one at a time. Slow on large sheets."));
+
         columnSelector.valueProperty().addListener((obs, oldVal, newVal) -> {
-            if (newVal != null && dataController != null) {
-                detectColumnType(newVal);
-            }
+            if (newVal != null) detectColumnType(newVal);
         });
+
+        columnTypeLabel.setText("");
+        watchModelLoad();
+        updateModelStatus();
+        updateDataStatus();
     }
 
-    private void setupUI() {
-        aiStatusLabel.setText("Ready");
-        aiProgressBar.setVisible(false);
-        tokenCountLabel.setText("Tokens: 0");
-        chatContainer.setStyle("-fx-padding: 10; -fx-spacing: 10;");
-        cleanDataBtn.setDisable(true);
-        cleanColumnBtn.setDisable(true);
-        if (terminateBtn != null) {
-            terminateBtn.setDisable(true);
-            terminateBtn.setVisible(false);
-        }
-        columnTypeLabel.setText("Type: Unknown");
+    public void setDataController(DataController dataController) {
+        this.dataController = dataController;
+        updateDataStatus();
     }
 
-    private void loadModelInBackground() {
-        new Thread(() -> {
-            try {
-                // poll until the background loader finishes (success or failure)
-                for (int i = 0; i < 240 && !qwenService.isAvailable(); i++) {
-                    if (i == 0) {
-                        Platform.runLater(() -> {
-                            modelStatusLabel.setText("● Loading model...");
-                            modelStatusLabel.setStyle("-fx-text-fill: #ffc107;");
-                            aiStatusLabel.setText("Loading Qwen model...");
-                        });
-                    }
-                    Thread.sleep(500);
-                }
-                Platform.runLater(() -> updateModelStatus());
-            } catch (Exception e) {
-                Platform.runLater(() -> {
-                    modelStatusLabel.setText("● Error loading model");
-                    modelStatusLabel.setStyle("-fx-text-fill: #dc3545;");
-                    aiStatusLabel.setText("Error: " + e.getMessage());
-                });
+    /**
+     * Polls the model loader on the FX thread until the model is ready or two
+     * minutes pass. The timeline stops itself, so no thread is left behind.
+     */
+    private void watchModelLoad() {
+        if (modelPoll != null) modelPoll.stop();
+        modelPoll = new Timeline(new KeyFrame(Duration.millis(500), e -> {
+            if (qwenService.isAvailable() || aiChatViewRoot.getScene() == null) {
+                modelPoll.stop();
             }
-        }, "qwen-status-poller").start();
+            updateModelStatus();
+        }));
+        modelPoll.setCycleCount(240);
+        modelPoll.play();
     }
 
     private void updateModelStatus() {
-        if (qwenService.isAvailable()) {
-            modelStatusLabel.setText("● Online");
-            modelStatusLabel.setStyle("-fx-text-fill: #28a745;");
-            cleanDataBtn.setDisable(false);
-            cleanColumnBtn.setDisable(false);
-
-            if (qwenService.hasCachedData()) {
-                aiStatusLabel.setText("Ready - SQLite: " + qwenService.getTrackedFileName());
-                populateColumns();
-            } else {
-                aiStatusLabel.setText("Ready - Load data first");
-                cleanDataBtn.setDisable(true);
-                cleanColumnBtn.setDisable(true);
-            }
+        boolean ready = qwenService.isAvailable();
+        modelReady.set(ready);
+        if (ready) {
+            modelStatusLabel.setText("Model ready");
+            modelStatusLabel.getStyleClass().setAll("status", "status-ok");
+        } else if (modelPoll != null && modelPoll.getStatus() == Timeline.Status.RUNNING) {
+            modelStatusLabel.setText("Model loading");
+            modelStatusLabel.getStyleClass().setAll("status", "status-warn");
         } else {
-            modelStatusLabel.setText("● Offline");
-            modelStatusLabel.setStyle("-fx-text-fill: #dc3545;");
-            cleanDataBtn.setDisable(true);
-            cleanColumnBtn.setDisable(true);
-            aiStatusLabel.setText("⚠️ Qwen model not available");
+            modelStatusLabel.setText("Model unavailable");
+            modelStatusLabel.getStyleClass().setAll("status", "status-error");
         }
+        updateDataStatus();
     }
 
-    private void populateColumns() {
-        if (dataController == null || dataController.getMultiSheetModel() == null) return;
-
-        String currentSheet = dataController.getCurrentSheet();
-        if (currentSheet == null) return;
-
-        var sheetData = dataController.getMultiSheetModel().getSheet(currentSheet);
-        if (sheetData == null) return;
-
-        columnSelector.getItems().clear();
-        columnSelector.getItems().addAll(sheetData.getHeaders());
-
-        if (!columnSelector.getItems().isEmpty()) {
-            columnSelector.getSelectionModel().select(0);
-        }
-    }
-
-    private void detectColumnType(String columnName) {
-        if (dataController == null || dataController.getMultiSheetModel() == null) return;
-
-        String currentSheet = dataController.getCurrentSheet();
-        if (currentSheet == null) return;
-
-        var sheetData = dataController.getMultiSheetModel().getSheet(currentSheet);
-        if (sheetData == null) return;
-
-        List<String> samples = new ArrayList<>();
-        int count = 0;
-        for (Map<String, String> row : sheetData.getRows()) {
-            if (count++ >= 10) break;
-            String value = row.get(columnName);
-            if (value != null && !value.isEmpty()) {
-                samples.add(value);
-            }
-        }
-
-        QwenAgentService.ColumnType type = qwenService.detectColumnType(columnName, samples);
-        columnTypeLabel.setText("Type: " + type.name());
-    }
-
-    // ===== TERMINATE METHOD =====
-    @FXML
-    private void handleTerminate() {
-        if (!isProcessing) {
-            addSystemMessage("ℹ️ No process is running.", "#ffc107");
-            return;
-        }
-
-        Alert confirm = new Alert(Alert.AlertType.CONFIRMATION);
-        confirm.setTitle("Terminate Process");
-        confirm.setHeaderText("⚠️ Are you sure you want to terminate the cleaning process?");
-        confirm.setContentText("This will stop the current cleaning operation. Partial changes may have been applied.");
-        confirm.getButtonTypes().setAll(ButtonType.YES, ButtonType.NO);
-
-        Optional<ButtonType> result = confirm.showAndWait();
-        if (result.isPresent() && result.get() == ButtonType.YES) {
-            stopRequested.set(true);
-            if (currentFuture != null) {
-                currentFuture.cancel(true);
-            }
-            addSystemMessage("⏹️ Terminating process...", "#dc3545");
-            if (terminateBtn != null) {
-                terminateBtn.setDisable(true);
-                terminateBtn.setText("⏹️ Stopping...");
-            }
-            aiStatusLabel.setText("⏹️ Terminating...");
-        }
-    }
-
-    // ===== UI HELPER METHODS =====
-    private void addSystemMessage(String content, String bgColor) {
-        HBox wrapper = new HBox();
-        wrapper.setAlignment(Pos.CENTER);
-        wrapper.setPadding(new Insets(5, 0, 5, 0));
-
-        Label label = new Label(content);
-        label.setStyle("-fx-background-color: " + bgColor + "; -fx-background-radius: 15; -fx-padding: 6 15 6 15; -fx-text-fill: white; -fx-font-size: 11;");
-        wrapper.getChildren().add(label);
-        chatContainer.getChildren().add(wrapper);
-        scrollToBottom();
-    }
-
-    private void addAssistantMessage(String content) {
-        HBox wrapper = new HBox();
-        wrapper.setAlignment(Pos.CENTER_LEFT);
-        wrapper.setPadding(new Insets(5, 10, 5, 10));
-        wrapper.setMaxWidth(Double.MAX_VALUE);
-
-        VBox messageBox = new VBox(4);
-        messageBox.setMaxWidth(chatContainer.getWidth() * 0.85);
-        messageBox.setPrefWidth(chatContainer.getWidth() * 0.85);
-        messageBox.setMinWidth(100);
-        messageBox.setStyle("-fx-background-color: white; -fx-background-radius: 15 15 15 5; -fx-padding: 12; -fx-border-color: #dee2e6; -fx-border-radius: 15;");
-
-        Label label = new Label(content);
-        label.setWrapText(true);
-        label.setStyle("-fx-text-fill: #212529; -fx-font-size: 13; -fx-line-spacing: 2;");
-        label.setMaxWidth(Double.MAX_VALUE);
-        label.setMinWidth(1);
-        label.setPrefWidth(messageBox.getPrefWidth() - 24);
-        messageBox.getChildren().add(label);
-
-        Label timeLabel = new Label("Qwen • " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm")));
-        timeLabel.setStyle("-fx-text-fill: #6c757d; -fx-font-size: 9;");
-        messageBox.getChildren().add(timeLabel);
-
-        wrapper.getChildren().add(messageBox);
-        chatContainer.getChildren().add(wrapper);
-        scrollToBottom();
-    }
-
-    private void addResultMessage(String summary, int changes) {
-        HBox wrapper = new HBox();
-        wrapper.setAlignment(Pos.CENTER_LEFT);
-        wrapper.setPadding(new Insets(5, 10, 5, 10));
-        wrapper.setMaxWidth(Double.MAX_VALUE);
-
-        VBox messageBox = new VBox(8);
-        messageBox.setMaxWidth(chatContainer.getWidth() * 0.85);
-        messageBox.setPrefWidth(chatContainer.getWidth() * 0.85);
-        messageBox.setMinWidth(200);
-        messageBox.setStyle("-fx-background-color: #e8f5e9; -fx-background-radius: 15 15 15 5; -fx-padding: 15; -fx-border-color: #a5d6a7; -fx-border-radius: 15;");
-
-        Label summaryLabel = new Label(summary);
-        summaryLabel.setWrapText(true);
-        summaryLabel.setStyle("-fx-text-fill: #1b5e20; -fx-font-size: 13; -fx-line-spacing: 2; -fx-font-weight: bold;");
-        summaryLabel.setMaxWidth(Double.MAX_VALUE);
-        messageBox.getChildren().add(summaryLabel);
-
-        if (changes > 0) {
-            Label changesLabel = new Label("✅ " + changes + " changes made");
-            changesLabel.setStyle("-fx-text-fill: #2e7d32; -fx-font-size: 12;");
-            messageBox.getChildren().add(changesLabel);
+    /** Data is usable when a file has been ingested and the table shows one of its sheets. */
+    private void updateDataStatus() {
+        boolean sheetShown = dataController != null && dataController.getCurrentSheet() != null;
+        hasData.set(qwenService.hasCachedData() && sheetShown);
+        if (busy.get()) return;
+        if (!modelReady.get()) {
+            aiStatusLabel.setText(modelPoll != null && modelPoll.getStatus() == Timeline.Status.RUNNING
+                    ? "The local model is loading."
+                    : "The local model file is missing. Run the launcher again to download it.");
+        } else if (!hasData.get()) {
+            aiStatusLabel.setText("Open a workbook to start.");
         } else {
-            Label noChangesLabel = new Label("✅ No changes needed - data is already clean!");
-            noChangesLabel.setStyle("-fx-text-fill: #2e7d32; -fx-font-size: 12;");
-            messageBox.getChildren().add(noChangesLabel);
-        }
-
-        Label timeLabel = new Label("Qwen • " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm")));
-        timeLabel.setStyle("-fx-text-fill: #6c757d; -fx-font-size: 9;");
-        messageBox.getChildren().add(timeLabel);
-
-        wrapper.getChildren().add(messageBox);
-        chatContainer.getChildren().add(wrapper);
-        scrollToBottom();
-    }
-
-    private void addChangeDetails(List<QwenAgentService.RowChange> changes) {
-        if (changes == null || changes.isEmpty()) return;
-
-        HBox wrapper = new HBox();
-        wrapper.setAlignment(Pos.CENTER_LEFT);
-        wrapper.setPadding(new Insets(5, 10, 5, 10));
-        wrapper.setMaxWidth(Double.MAX_VALUE);
-
-        VBox messageBox = new VBox(4);
-        messageBox.setMaxWidth(chatContainer.getWidth() * 0.85);
-        messageBox.setPrefWidth(chatContainer.getWidth() * 0.85);
-        messageBox.setMinWidth(200);
-        messageBox.setStyle("-fx-background-color: #fff3cd; -fx-background-radius: 15 15 15 5; -fx-padding: 12; -fx-border-color: #ffc107; -fx-border-radius: 15;");
-
-        Label titleLabel = new Label("📋 Changes made:");
-        titleLabel.setStyle("-fx-font-weight: bold; -fx-text-fill: #856404; -fx-font-size: 12;");
-        messageBox.getChildren().add(titleLabel);
-
-        int count = 0;
-        int total = changes.size();
-        int maxDisplay = 20;
-
-        for (QwenAgentService.RowChange change : changes) {
-            if (count++ >= maxDisplay) {
-                Label moreLabel = new Label("... and " + (total - maxDisplay) + " more changes");
-                moreLabel.setStyle("-fx-text-fill: #856404; -fx-font-size: 11; -fx-font-style: italic;");
-                messageBox.getChildren().add(moreLabel);
-                break;
+            aiStatusLabel.setText("Ready.");
+            if (chatContainer.getChildren().isEmpty()) {
+                addStarterPrompts();
             }
-            Label changeLabel = new Label("  Row " + change.getRowId() + ": \"" +
-                    truncate(change.getOriginalValue(), 30) + "\" → \"" +
-                    truncate(change.getCleanedValue(), 30) + "\"");
-            changeLabel.setStyle("-fx-text-fill: #856404; -fx-font-size: 11;");
-            changeLabel.setWrapText(true);
-            messageBox.getChildren().add(changeLabel);
         }
-
-        wrapper.getChildren().add(messageBox);
-        chatContainer.getChildren().add(wrapper);
-        scrollToBottom();
     }
 
-    private String truncate(String value, int maxLength) {
-        if (value == null) return "";
-        if (value.length() <= maxLength) return value;
-        return value.substring(0, maxLength) + "...";
-    }
-
-    private void scrollToBottom() {
+    /** Refreshes the column picker after the table shows a new or reloaded sheet. */
+    public void onTableDataChanged() {
         Platform.runLater(() -> {
-            if (chatContainer.getParent() instanceof ScrollPane scrollPane) {
-                scrollPane.setVvalue(1.0);
-            }
-        });
-    }
-
-    // ===== RESET UI STATE =====
-    private void resetUIState() {
-        isProcessing = false;
-        stopRequested.set(false);
-        currentFuture = null;
-        cleanColumnBtn.setDisable(false);
-        cleanColumnBtn.setText("🧹 Clean Column");
-        cleanDataBtn.setDisable(false);
-        if (terminateBtn != null) {
-            terminateBtn.setDisable(true);
-            terminateBtn.setVisible(false);
-            terminateBtn.setText("⏹️ Stop");
-        }
-        aiProgressBar.setVisible(false);
-        aiStatusLabel.setText("Ready");
-    }
-
-    // ===== PUBLIC SETTERS =====
-    public void setDataController(DataController dataController) {
-        this.dataController = dataController;
-        if (qwenService.isAvailable() && qwenService.hasCachedData()) {
             populateColumns();
-        }
-    }
-
-    public void setMainController(MainController mainController) {
-        if (mainController != null) {
-            this.dataController = mainController.getDataController();
-        }
+            updateDataStatus();
+        });
     }
 
     /** Called after a file was opened. The SQLite import reports its own status. */
@@ -388,405 +193,466 @@ public class AiChatController implements Initializable {
         });
     }
 
-    /** Refreshes the column picker after the table shows a new or reloaded sheet. */
-    public void onTableDataChanged() {
-        Platform.runLater(this::populateColumns);
-    }
-
+    /** Kept for the screenshot harness, which feeds rows directly. */
     public void notifyFileLoaded(String fileName, List<Map<String, String>> dataRows) {
         if (dataRows != null && !dataRows.isEmpty()) {
             qwenService.ingestDatasetSnapshot(fileName, dataRows);
-            Platform.runLater(() -> {
-                String message = "📂 Data loaded: " + fileName + " (" + dataRows.size() + " rows)\n\nReady to clean!";
-                addAssistantMessage(message);
-                updateModelStatus();
-                cleanDataBtn.setDisable(false);
-                cleanColumnBtn.setDisable(false);
-                populateColumns();
-            });
         }
+        notifyFileLoaded(fileName);
     }
 
     public void updateDatabaseStatus(String fileName, Map<String, Integer> sheetRowCounts) {
         Platform.runLater(() -> {
-            int totalRows = sheetRowCounts.values().stream().mapToInt(Integer::intValue).sum();
-            String message = "📊 Data loaded to SQLite!\n\n" +
-                    "📁 File: " + fileName + "\n" +
-                    "📋 Sheets: " + sheetRowCounts.size() + "\n" +
-                    "📈 Total rows: " + totalRows + "\n\n" +
-                    "Select a column and click 'Clean Column'!";
-
+            int sheets = sheetRowCounts != null ? sheetRowCounts.size() : 0;
+            int rows = sheetRowCounts != null ? sheetRowCounts.values().stream().mapToInt(Integer::intValue).sum() : 0;
             chatContainer.getChildren().clear();
-            addAssistantMessage(message);
+            startersShown = false;
+            addAssistantMessage("Loaded " + fileName + " into the database with " + sheets
+                    + (sheets == 1 ? " sheet" : " sheets") + " and " + rows + " rows. "
+                    + "Ask a question or pick a column to clean.");
+            addStarterPrompts();
             updateModelStatus();
-
-            aiStatusLabel.setText("Ready - SQLite: " + fileName);
-            modelStatusLabel.setText("● SQLite Active");
-            modelStatusLabel.setStyle("-fx-text-fill: #17a2b8;");
-            cleanDataBtn.setDisable(false);
-            cleanColumnBtn.setDisable(false);
             populateColumns();
         });
     }
 
-    // ===== CHAT: natural-language → SQL agent =====
+    private void populateColumns() {
+        List<String> headers = dataController == null
+                ? List.of() : dataController.getCurrentHeaders();
+        String previous = columnSelector.getValue();
+        columnSelector.getItems().setAll(headers);
+        columnTypeLabel.setText("");
+        if (headers.isEmpty()) {
+            columnSelector.getSelectionModel().clearSelection();
+        } else if (previous != null && headers.contains(previous)) {
+            columnSelector.getSelectionModel().select(previous);
+        } else {
+            columnSelector.getSelectionModel().select(0);
+        }
+        updateDataStatus();
+    }
+
+    private void detectColumnType(String columnName) {
+        List<String> samples = new ArrayList<>();
+        if (dataController != null && dataController.getFilteredData() != null) {
+            for (Map<String, String> row : dataController.getFilteredData()) {
+                String value = row.get(columnName);
+                if (value != null && !value.isEmpty()) {
+                    samples.add(value);
+                }
+                if (samples.size() >= 10) break;
+            }
+        }
+        if (samples.isEmpty()) {
+            columnTypeLabel.setText("");
+            return;
+        }
+        QwenAgentService.ColumnType type = qwenService.detectColumnType(columnName, samples);
+        columnTypeLabel.setText("Detected as " + type.name().toLowerCase(Locale.ROOT));
+    }
+
+    // ===== BUSY STATE =====
+
+    private void begin(boolean stoppable, String status) {
+        stopRequested.set(false);
+        stopping.set(false);
+        busy.set(true);
+        cleaning.set(stoppable);
+        aiProgressBar.setProgress(stoppable ? 0 : ProgressBar.INDETERMINATE_PROGRESS);
+        aiStatusLabel.setText(status);
+        aiStatusLabel.getStyleClass().setAll("status", "status-info");
+    }
+
+    private void end() {
+        busy.set(false);
+        cleaning.set(false);
+        stopping.set(false);
+        updateDataStatus();
+    }
+
+    private void setStatus(String text, String styleClass) {
+        aiStatusLabel.setText(text);
+        aiStatusLabel.getStyleClass().setAll("status", styleClass);
+    }
+
+    // ===== CHAT =====
+
     @FXML
     private void handleSendMessage() {
+        if (chatInput.isDisabled()) return;
         String text = chatInput.getText() == null ? "" : chatInput.getText().trim();
         if (text.isEmpty()) return;
+        sendQuestion(text);
+    }
 
-        if (isProcessing) {
-            addSystemMessage("⏳ Please wait for the current task to finish.", "#ffc107");
-            return;
-        }
-        if (!qwenService.isAvailable()) {
-            addSystemMessage("❌ Qwen model not available (still loading, or app_models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf is missing).", "#dc3545");
-            return;
-        }
-        if (!qwenService.hasCachedData()) {
-            addSystemMessage("❌ No data loaded — import an Excel file first.", "#dc3545");
-            return;
-        }
-
+    private void sendQuestion(String text) {
         addUserMessage(text);
         chatInput.clear();
-        sendChatBtn.setDisable(true);
-        isProcessing = true;
-        aiStatusLabel.setText("Thinking...");
+        begin(false, "Thinking.");
 
         qwenService.chat(text, null)
-                .thenAcceptAsync(result -> Platform.runLater(() -> {
-                    StringBuilder sb = new StringBuilder(result.getNaturalLanguageResponse());
-                    if (result.getSqlExecuted() != null && !result.getSqlExecuted().isEmpty()) {
-                        sb.append("\n\nSQL:\n").append(result.getSqlExecuted());
+                .whenCompleteAsync((result, error) -> {
+                    if (error != null) {
+                        Throwable cause = error.getCause() != null ? error.getCause() : error;
+                        logger.error("Chat failed", cause);
+                        addSystemMessage("The question could not be answered. " + message(cause), "chat-system-error");
+                    } else {
+                        addAssistantMessage(formatAnswer(result));
                     }
-                    if (result.hasData()) {
-                        sb.append("\n");
-                        int shown = 0;
-                        for (Map<String, Object> row : result.getRows()) {
-                            if (shown++ >= 10) {
-                                sb.append("… ").append(result.getRows().size() - 10).append(" more rows\n");
-                                break;
-                            }
-                            StringBuilder line = new StringBuilder("• ");
-                            int i = 0;
-                            for (Object v : row.values()) {
-                                if (i++ > 0) line.append(" | ");
-                                line.append(v == null ? "null" : v.toString());
-                            }
-                            sb.append(line).append("\n");
-                        }
-                    }
-                    addAssistantMessage(sb.toString().trim());
-                    sendChatBtn.setDisable(false);
-                    isProcessing = false;
-                    aiStatusLabel.setText("Ready");
-                }))
-                .exceptionally(throwable -> {
-                    Platform.runLater(() -> {
-                        addSystemMessage("❌ Chat error: " + throwable.getMessage(), "#dc3545");
-                        sendChatBtn.setDisable(false);
-                        isProcessing = false;
-                        aiStatusLabel.setText("Ready");
-                    });
-                    return null;
-                });
+                    end();
+                }, Platform::runLater);
     }
 
-    private void addUserMessage(String content) {
-        HBox wrapper = new HBox();
-        wrapper.setAlignment(Pos.CENTER_RIGHT);
-        wrapper.setPadding(new Insets(5, 10, 5, 10));
-
-        VBox messageBox = new VBox(4);
-        messageBox.setMaxWidth(chatContainer.getWidth() * 0.7);
-        messageBox.setPrefWidth(chatContainer.getWidth() * 0.7);
-        messageBox.setMinWidth(100);
-        messageBox.setStyle("-fx-background-color: #1976d2; -fx-background-radius: 15 15 5 15; -fx-padding: 12;");
-
-        Label label = new Label(content);
-        label.setWrapText(true);
-        label.setStyle("-fx-text-fill: white; -fx-font-size: 13; -fx-line-spacing: 2;");
-        label.setMaxWidth(Double.MAX_VALUE);
-        messageBox.getChildren().add(label);
-
-        Label timeLabel = new Label("You • " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm")));
-        timeLabel.setStyle("-fx-text-fill: rgba(255,255,255,0.7); -fx-font-size: 9;");
-        messageBox.getChildren().add(timeLabel);
-
-        wrapper.getChildren().add(messageBox);
-        chatContainer.getChildren().add(wrapper);
-        scrollToBottom();
-    }
-
-    // ===== CLEAN COLUMN =====
-    @FXML
-    private void handleCleanColumn() {
-        if (isProcessing) {
-            addSystemMessage("⏳ Please wait for the current cleaning to finish.", "#ffc107");
-            return;
+    private static String formatAnswer(QwenAgentService.QueryResult result) {
+        StringBuilder sb = new StringBuilder(result.getNaturalLanguageResponse() == null
+                ? "" : result.getNaturalLanguageResponse().trim());
+        if (result.getSqlExecuted() != null && !result.getSqlExecuted().isBlank()) {
+            sb.append("\n\nSQL\n").append(result.getSqlExecuted().trim());
         }
-
-        String selectedColumn = columnSelector.getValue();
-        if (selectedColumn == null || selectedColumn.isEmpty()) {
-            addSystemMessage("❌ Please select a column to clean.", "#dc3545");
-            return;
-        }
-
-        if (dataController == null || dataController.getMultiSheetModel() == null) {
-            addSystemMessage("❌ No data loaded. Please load an Excel file first.", "#dc3545");
-            return;
-        }
-
-        if (!qwenService.isAvailable()) {
-            addSystemMessage("❌ Qwen model not available. Please check the model file.", "#dc3545");
-            return;
-        }
-
-        String currentSheet = dataController.getCurrentSheet();
-        if (currentSheet == null) {
-            addSystemMessage("❌ No sheet selected.", "#dc3545");
-            return;
-        }
-
-        int batchSize = batchSizeSelector.getValue() != null ? batchSizeSelector.getValue() : 20;
-        String tableName = sanitizeTableName(currentSheet);
-
-        addSystemMessage("🧹 Starting column cleaning: " + selectedColumn, "#28a745");
-        addSystemMessage("📊 Table: " + currentSheet + ", Batch size: " + batchSize, "#17a2b8");
-
-        // Reset stop flag
-        stopRequested.set(false);
-        isProcessing = true;
-        cleanColumnBtn.setDisable(true);
-        cleanColumnBtn.setText("⏳ Cleaning...");
-        cleanDataBtn.setDisable(true);
-        if (terminateBtn != null) {
-            terminateBtn.setDisable(false);
-            terminateBtn.setVisible(true);
-            terminateBtn.setText("⏹️ Stop");
-        }
-        aiProgressBar.setVisible(true);
-        aiProgressBar.setProgress(0);
-        aiStatusLabel.setText("Starting...");
-
-        currentFuture = qwenService.cleanColumn(
-                tableName,
-                selectedColumn,
-                batchSize,
-                (progress, message) -> {
-                    Platform.runLater(() -> {
-                        // Check if stop was requested
-                        if (stopRequested.get()) {
-                            aiStatusLabel.setText("⏹️ Stopping...");
-                            return;
-                        }
-                        aiProgressBar.setProgress(progress);
-                        aiStatusLabel.setText(message);
-                    });
-                }
-        );
-
-        currentFuture.thenAcceptAsync(result -> {
-            Platform.runLater(() -> {
-                // Check if stopped
-                if (stopRequested.get()) {
-                    addSystemMessage("⏹️ Process stopped by user. Partial changes applied.", "#dc3545");
-                    if (!result.getChanges().isEmpty()) {
-                        addChangeDetails(result.getChanges());
-                        addResultMessage("⚠️ Partial cleaning: " + result.getRowsChanged() + " changes applied before stop.",
-                                result.getRowsChanged());
-                    }
-                    resetUIState();
-                    return;
-                }
-
-                isProcessing = false;
-                cleanColumnBtn.setDisable(false);
-                cleanColumnBtn.setText("🧹 Clean Column");
-                cleanDataBtn.setDisable(false);
-                if (terminateBtn != null) {
-                    terminateBtn.setDisable(true);
-                    terminateBtn.setVisible(false);
-                }
-                aiProgressBar.setVisible(false);
-                aiStatusLabel.setText("Ready");
-
-                tokenCount += result.getTotalRows() / 2;
-                tokenCountLabel.setText("Tokens: ~" + tokenCount);
-
-                if (result.hasChanges()) {
-                    addResultMessage("✅ Column cleaning complete! " +
-                                    result.getRowsChanged() + " rows changed.",
-                            result.getRowsChanged());
-
-                    // ===== SHOW INDIVIDUAL CHANGES =====
-                    addChangeDetails(result.getChanges());
-
-                    // Refresh the table
-                    if (dataController != null) {
-                        dataController.refreshData();
-                    }
-                } else {
-                    addResultMessage("✅ No changes needed - column is already clean!", 0);
-                }
-                currentFuture = null;
-            });
-        }).exceptionally(throwable -> {
-            Platform.runLater(() -> {
-                if (stopRequested.get()) {
-                    addSystemMessage("⏹️ Process stopped by user.", "#dc3545");
-                } else {
-                    addSystemMessage("❌ Error during cleaning: " + throwable.getMessage(), "#dc3545");
-                }
-                resetUIState();
-                currentFuture = null;
-            });
-            return null;
-        });
-    }
-
-    // ===== CLEAN ALL ROWS =====
-    @FXML
-    private void handleCleanData() {
-        if (isProcessing) {
-            addSystemMessage("⏳ Please wait for the current cleaning to finish.", "#ffc107");
-            return;
-        }
-
-        if (dataController == null || dataController.getFilteredData() == null ||
-                dataController.getFilteredData().isEmpty()) {
-            addSystemMessage("❌ No data loaded. Please load an Excel file first.", "#dc3545");
-            return;
-        }
-
-        if (!qwenService.isAvailable()) {
-            addSystemMessage("❌ Qwen model not available. Please check the model file.", "#dc3545");
-            return;
-        }
-
-        addSystemMessage("🧹 Starting AI data cleaning (row-by-row)...", "#28a745");
-
-        // Reset stop flag
-        stopRequested.set(false);
-        isProcessing = true;
-        cleanDataBtn.setDisable(true);
-        cleanDataBtn.setText("⏳ Cleaning...");
-        cleanColumnBtn.setDisable(true);
-        if (terminateBtn != null) {
-            terminateBtn.setDisable(false);
-            terminateBtn.setVisible(true);
-            terminateBtn.setText("⏹️ Stop");
-        }
-        aiProgressBar.setVisible(true);
-        aiProgressBar.setProgress(ProgressBar.INDETERMINATE_PROGRESS);
-        aiStatusLabel.setText("Cleaning data...");
-
-        var masterData = dataController.getFilteredData();
-        List<Map<String, String>> dataList = new ArrayList<>(masterData);
-
-        // Use CompletableFuture with stop checking
-        CompletableFuture.supplyAsync(() -> {
-            int totalRows = dataList.size();
-            int changesMade = 0;
-
-            for (int i = 0; i < totalRows; i++) {
-                // Check if stop requested
-                if (stopRequested.get() || Thread.currentThread().isInterrupted()) {
-                    int finalI1 = i;
-                    Platform.runLater(() -> {
-                        addSystemMessage("⏹️ Stopped at row " + (finalI1 + 1) + "/" + totalRows, "#dc3545");
-                    });
+        if (result.hasData()) {
+            sb.append("\n\nRows\n");
+            int shown = 0;
+            for (Map<String, Object> row : result.getRows()) {
+                if (shown++ >= MAX_TABLE_ROWS_SHOWN) {
+                    sb.append("- ").append(result.getRows().size() - MAX_TABLE_ROWS_SHOWN).append(" more rows\n");
                     break;
                 }
-
-                Map<String, String> rowCopy = new HashMap<>(dataList.get(i));
-                try {
-                    Map<String, String> corrections = qwenService.suggestCorrections(rowCopy).get();
-                    if (corrections != null && !corrections.isEmpty()) {
-                        int rowChanges = corrections.size();
-                        changesMade += rowChanges;
-                        int finalI = i;
-                        int finalChangesMade = changesMade;
-                        Platform.runLater(() -> {
-                            masterData.get(finalI).putAll(corrections);
-                            dataController.getDataTable().refresh();
-                            aiStatusLabel.setText("Cleaning row " + (finalI + 1) + "/" + totalRows + " (" + finalChangesMade + " changes)");
-                        });
-                    }
-                } catch (Exception e) {
-                    System.err.println("❌ Error cleaning row " + i + ": " + e.getMessage());
+                StringBuilder line = new StringBuilder("- ");
+                int i = 0;
+                for (Object value : row.values()) {
+                    if (i++ > 0) line.append(", ");
+                    line.append(value == null ? "null" : value.toString());
                 }
+                sb.append(line).append('\n');
             }
-            return changesMade;
-        }).thenAcceptAsync(changesMade -> {
-            Platform.runLater(() -> {
-                boolean wasStopped = stopRequested.get();
-                resetUIState();
-                cleanDataBtn.setText("🧹 Clean All Rows");
-                cleanColumnBtn.setDisable(false);
-
-                tokenCount += dataList.size() / 2;
-                tokenCountLabel.setText("Tokens: ~" + tokenCount);
-
-                if (wasStopped) {
-                    addSystemMessage("⏹️ Process stopped by user. " + changesMade + " changes applied.", "#dc3545");
-                    if (changesMade > 0) {
-                        addResultMessage("⚠️ Partial cleaning: " + changesMade + " changes applied.", changesMade);
-                    }
-                } else if (changesMade > 0) {
-                    addResultMessage("✅ Row cleaning complete! " + changesMade + " changes made.", changesMade);
-                } else {
-                    addResultMessage("✅ Data is already clean!", 0);
-                }
-            });
-        }).exceptionally(throwable -> {
-            Platform.runLater(() -> {
-                if (stopRequested.get()) {
-                    addSystemMessage("⏹️ Process stopped by user.", "#dc3545");
-                } else {
-                    addSystemMessage("❌ Error during cleaning: " + throwable.getMessage(), "#dc3545");
-                }
-                resetUIState();
-                cleanDataBtn.setText("🧹 Clean All Rows");
-                cleanColumnBtn.setDisable(false);
-            });
-            return null;
-        });
+        }
+        return sb.toString().trim();
     }
 
     @FXML
     private void handleClearChat() {
-        Alert confirm = new Alert(Alert.AlertType.CONFIRMATION);
-        confirm.setTitle("Clear Chat");
-        confirm.setHeaderText("Clear all chat messages?");
-        confirm.setContentText("This will remove all messages from the chat history.");
-        Optional<ButtonType> result = confirm.showAndWait();
-        if (result.isPresent() && result.get() == ButtonType.OK) {
-            chatContainer.getChildren().clear();
-            if (qwenService.hasCachedData()) {
-                addAssistantMessage("Chat cleared. Data is still loaded. Select a column and click 'Clean Column'!");
-            } else {
-                addAssistantMessage("Chat cleared. Load an Excel file to start cleaning!");
-            }
-            tokenCount = 0;
-            tokenCountLabel.setText("Tokens: 0");
+        if (!Ui.confirm(Ui.ownerOf(aiChatViewRoot), "Clear Chat", "Remove every message from the chat?",
+                "Clear", "Cancel")) {
+            return;
+        }
+        chatContainer.getChildren().clear();
+        startersShown = false;
+        addSystemMessage(qwenService.hasCachedData()
+                ? "Chat cleared. The data is still loaded."
+                : "Chat cleared. Open a workbook to start.", "chat-system-info");
+        if (modelReady.get() && hasData.get()) {
+            addStarterPrompts();
         }
     }
 
-    private String sanitizeTableName(String name) {
-        return name.trim().replaceAll("[^a-zA-Z0-9_]", "_").replaceAll("_+", "_");
+    // ===== CLEAN COLUMN =====
+
+    @FXML
+    private void handleCleanColumn() {
+        String selectedColumn = columnSelector.getValue();
+        if (selectedColumn == null || busy.get()) return;
+        String sheet = dataController == null ? null : dataController.getCurrentSheet();
+        if (sheet == null) {
+            addSystemMessage("Open a workbook first.", "chat-system-error");
+            return;
+        }
+
+        int batchSize = batchSizeSelector.getValue() != null ? batchSizeSelector.getValue() : 20;
+        addSystemMessage("Cleaning column " + selectedColumn + " in batches of " + batchSize + ".",
+                "chat-system-info");
+        begin(true, "Reading " + selectedColumn);
+
+        qwenService.resetStopFlag();
+        qwenService.cleanColumn(DatabaseSetupService.sanitizeTableName(sheet), selectedColumn, batchSize,
+                        (progress, message) -> Platform.runLater(() -> {
+                            if (!stopping.get()) {
+                                aiProgressBar.setProgress(progress);
+                                aiStatusLabel.setText(message);
+                            }
+                        }))
+                .whenCompleteAsync((result, error) -> {
+                    if (error != null) {
+                        Throwable cause = error.getCause() != null ? error.getCause() : error;
+                        if (stopRequested.get()) {
+                            addSystemMessage("Stopped. Changes made before the stop are kept.", "chat-system-warn");
+                        } else {
+                            logger.error("Column cleaning failed", cause);
+                            addSystemMessage("Column cleaning failed. " + message(cause), "chat-system-error");
+                        }
+                    } else if (result.hasChanges()) {
+                        addResultMessage("Cleaned " + result.getColumnName() + ", " + result.getRowsChanged()
+                                + (result.getRowsChanged() == 1 ? " row changed." : " rows changed."));
+                        addChangeDetails(result.getChanges());
+                        reloadTable();
+                    } else {
+                        addResultMessage("Column " + result.getColumnName() + " is already clean.");
+                    }
+                    end();
+                }, Platform::runLater);
     }
 
-    public boolean hasCachedData() {
-        return qwenService.hasCachedData();
+    // ===== CLEAN ALL ROWS =====
+
+    /**
+     * Asks the model for corrections for every visible row that carries a row
+     * id. Changes are keyed by _row_id and written to SQLite by DataController.
+     */
+    @FXML
+    private void handleCleanData() {
+        if (dataController == null || busy.get()) return;
+
+        List<Map<String, String>> rows = new ArrayList<>();
+        int withoutId = 0;
+        if (dataController.getFilteredData() != null) {
+            for (Map<String, String> row : dataController.getFilteredData()) {
+                if (row.get(DataController.ROW_ID_KEY) != null) {
+                    rows.add(new LinkedHashMap<>(row));
+                } else {
+                    withoutId++;
+                }
+            }
+        }
+        if (rows.isEmpty()) {
+            addSystemMessage("No rows with a database id. Wait for the import to finish, then try again.",
+                    "chat-system-warn");
+            return;
+        }
+        if (withoutId > 0) {
+            addSystemMessage(withoutId + " rows have no database id yet and are skipped.", "chat-system-warn");
+        }
+
+        addSystemMessage("Checking " + rows.size() + " rows, one at a time.", "chat-system-info");
+        begin(true, "Checking " + rows.size() + " rows.");
+
+        Task<CleanRun> task = new Task<>() {
+            @Override
+            protected CleanRun call() {
+                List<Map<String, Object>> batch = new ArrayList<>();
+                int done = 0;
+                for (Map<String, String> row : rows) {
+                    if (stopRequested.get() || Thread.currentThread().isInterrupted()) {
+                        break;
+                    }
+                    Map<String, String> sample = new LinkedHashMap<>(row);
+                    sample.remove(DataController.ROW_ID_KEY);
+                    try {
+                        Map<String, String> corrections = qwenService.suggestCorrections(sample).get();
+                        if (corrections != null) {
+                            for (Map.Entry<String, String> entry : corrections.entrySet()) {
+                                if (entry.getValue() == null || Objects.equals(entry.getValue(), row.get(entry.getKey()))) {
+                                    continue;
+                                }
+                                batch.add(Map.of("id", row.get(DataController.ROW_ID_KEY),
+                                        "col", entry.getKey(), "val", entry.getValue()));
+                            }
+                        }
+                    } catch (CancellationException e) {
+                        break;
+                    } catch (Exception e) {
+                        logger.warn("No correction for a row, reason {}", e.getMessage());
+                    }
+                    done++;
+                    if (done % 10 == 0) {
+                        final int progress = done;
+                        final int changes = batch.size();
+                        Platform.runLater(() -> {
+                            if (!stopping.get()) {
+                                aiProgressBar.setProgress((double) progress / rows.size());
+                                aiStatusLabel.setText("Checked " + progress + " of " + rows.size()
+                                        + " rows, " + changes + " changes so far.");
+                            }
+                        });
+                    }
+                }
+                return new CleanRun(done, batch, stopRequested.get());
+            }
+        };
+        task.setOnSucceeded(e -> saveRun(task.getValue(), rows.size()));
+        task.setOnFailed(e -> {
+            logger.error("Row cleaning failed", task.getException());
+            addSystemMessage("Row cleaning failed. " + message(task.getException()), "chat-system-error");
+            end();
+        });
+        Thread thread = new Thread(task, "ai-clean-rows");
+        thread.setDaemon(true);
+        thread.start();
     }
 
-    public String getCachedFileName() {
-        return qwenService.getTrackedFileName();
+    private record CleanRun(int rowsChecked, List<Map<String, Object>> batch, boolean stopped) {
     }
 
-    public int getCachedRowCount() {
-        return qwenService.getTotalRowsCached();
+    /** Writes the collected edits to SQLite, then reloads the table from the database. */
+    private void saveRun(CleanRun run, int totalRows) {
+        setStatus("Saving " + run.batch().size() + " changes.", "status-info");
+        dataController.saveCellEdits(run.batch()).whenComplete((unused, error) -> Platform.runLater(() -> {
+            if (error != null) {
+                addSystemMessage("The changes were not saved. " + message(error), "chat-system-error");
+            } else if (!run.batch().isEmpty()) {
+                addResultMessage("Checked " + run.rowsChecked() + " of " + totalRows + " rows, "
+                        + run.batch().size() + " changes saved.");
+                reloadTable();
+            } else if (run.stopped()) {
+                addResultMessage("Stopped after " + run.rowsChecked() + " rows. Nothing needed a change.");
+            } else {
+                addResultMessage("Checked " + run.rowsChecked() + " rows. Nothing needed a change.");
+            }
+            if (run.stopped() && !run.batch().isEmpty()) {
+                addSystemMessage("Stopped by you. Changes made before the stop are saved.", "chat-system-warn");
+            }
+            end();
+        }));
+    }
+
+    private void reloadTable() {
+        if (dataController != null) {
+            dataController.reloadFromDatabase();
+        }
+    }
+
+    @FXML
+    private void handleTerminate() {
+        if (!cleaning.get() || stopping.get()) return;
+        if (!Ui.confirm(Ui.ownerOf(aiChatViewRoot), "Stop Cleaning",
+                "Stop the cleaning run? Changes made so far are kept.", "Stop", "Keep Running")) {
+            return;
+        }
+        stopRequested.set(true);
+        stopping.set(true);
+        qwenService.requestStop();
+        aiStatusLabel.setText("Stopping after the current row.");
+    }
+
+    // ===== MESSAGES =====
+
+    /** A bubble whose width follows the chat pane instead of a snapshot of it. */
+    private VBox bubble(String styleClasses, double widthFraction) {
+        VBox box = new VBox(4);
+        box.getStyleClass().setAll(styleClasses.split(" "));
+        box.maxWidthProperty().bind(chatContainer.widthProperty().multiply(widthFraction));
+        return box;
+    }
+
+    private void wrapAndAdd(Region bubble, Pos alignment) {
+        HBox wrapper = new HBox();
+        wrapper.setAlignment(alignment);
+        wrapper.setPadding(new Insets(5, 10, 5, 10));
+        wrapper.getChildren().add(bubble);
+        chatContainer.getChildren().add(wrapper);
+        scrollToBottom();
+    }
+
+    private void addAssistantMessage(String content) {
+        addBubble(content, "chat-message", 0.85, Pos.CENTER_LEFT, true, "chat-meta");
+    }
+
+    private void addUserMessage(String content) {
+        addBubble(content, "chat-message-user", 0.7, Pos.CENTER_RIGHT, false, "chat-meta-user");
+    }
+
+    private void addResultMessage(String content) {
+        addBubble(content, "chat-message chat-result", 0.85, Pos.CENTER_LEFT, false, "chat-meta");
+    }
+
+    private void addBubble(String content, String styleClasses, double widthFraction, Pos alignment,
+                           boolean copyable, String metaClass) {
+        VBox box = bubble(styleClasses, widthFraction);
+
+        Label label = new Label(content == null ? "" : content);
+        label.setWrapText(true);
+        label.setMaxWidth(Double.MAX_VALUE);
+        box.getChildren().add(label);
+
+        HBox footer = new HBox(6);
+        footer.setAlignment(Pos.CENTER_LEFT);
+        Label timeLabel = new Label(time(styleClasses.contains("chat-message-user") ? "You" : "Qwen"));
+        timeLabel.getStyleClass().add(metaClass);
+        footer.getChildren().add(timeLabel);
+        if (copyable && content != null && !content.isEmpty()) {
+            Button copy = new Button("Copy");
+            copy.getStyleClass().add("chat-copy");
+            copy.setOnAction(e -> {
+                ClipboardContent clipboardContent = new ClipboardContent();
+                clipboardContent.putString(content);
+                Clipboard.getSystemClipboard().setContent(clipboardContent);
+                setStatus("Message copied.", "status-ok");
+            });
+            footer.getChildren().add(copy);
+        }
+        box.getChildren().add(footer);
+
+        if (startersShown) {
+            chatContainer.getChildren().removeIf(node -> node.getStyleClass().contains("chat-starters"));
+            startersShown = false;
+        }
+        wrapAndAdd(box, alignment);
+    }
+
+    private void addSystemMessage(String content, String styleClass) {
+        HBox wrapper = new HBox();
+        wrapper.setAlignment(Pos.CENTER);
+        wrapper.setPadding(new Insets(5, 0, 5, 0));
+        Label label = new Label(content);
+        label.setWrapText(true);
+        label.getStyleClass().addAll("chat-system", styleClass);
+        wrapper.getChildren().add(label);
+        chatContainer.getChildren().add(wrapper);
+        scrollToBottom();
+    }
+
+    private void addChangeDetails(List<QwenAgentService.RowChange> changes) {
+        if (changes == null || changes.isEmpty()) return;
+
+        StringBuilder details = new StringBuilder("Changes made");
+        int listed = 0;
+        for (QwenAgentService.RowChange change : changes) {
+            if (listed++ >= MAX_LISTED_CHANGES) {
+                details.append("\n- and ").append(changes.size() - MAX_LISTED_CHANGES).append(" more");
+                break;
+            }
+            details.append("\n- Row ").append(change.getRowId()).append(", ")
+                    .append(quote(change.getOriginalValue())).append(" changed to ")
+                    .append(quote(change.getCleanedValue()));
+        }
+        addBubble(details.toString(), "chat-message chat-changes", 0.85, Pos.CENTER_LEFT, true, "chat-meta");
+    }
+
+    private static String quote(String value) {
+        if (value == null) return "an empty value";
+        String trimmed = value.length() > 30 ? value.substring(0, 30) + "..." : value;
+        return "\"" + trimmed + "\"";
+    }
+
+    private void addStarterPrompts() {
+        if (startersShown) return;
+        startersShown = true;
+        FlowPane pane = new FlowPane();
+        pane.getStyleClass().add("chat-starters");
+        pane.setHgap(8);
+        pane.setVgap(8);
+        pane.setPadding(new Insets(5, 10, 5, 10));
+        for (String prompt : STARTER_PROMPTS) {
+            Button button = new Button(prompt);
+            button.getStyleClass().add("starter-prompt");
+            button.setOnAction(e -> sendQuestion(prompt));
+            pane.getChildren().add(button);
+        }
+        chatContainer.getChildren().add(pane);
+        scrollToBottom();
+    }
+
+    private void scrollToBottom() {
+        Platform.runLater(() -> chatScrollPane.setVvalue(1.0));
+    }
+
+    private static String time(String sender) {
+        return sender + " " + LocalDateTime.now().format(TIME);
+    }
+
+    private static String message(Throwable throwable) {
+        Throwable root = throwable;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        return root.getMessage() != null ? root.getMessage() : root.toString();
     }
 }

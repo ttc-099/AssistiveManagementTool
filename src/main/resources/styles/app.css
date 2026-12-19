@@ -238,7 +238,32 @@
     -fx-background-color: #1976d2;
     -fx-background-radius: 15 15 5 15;
     -fx-border-color: #1976d2;
+}
+.chat-message-user .label {
     -fx-text-fill: white;
+}
+.chat-result {
+    -fx-background-color: #e8f5e9;
+    -fx-border-color: #a5d6a7;
+}
+.chat-result .label {
+    -fx-text-fill: #1b5e20;
+}
+.chat-changes {
+    -fx-background-color: #fff3cd;
+    -fx-border-color: #e0a800;
+}
+.chat-changes .label {
+    -fx-text-fill: #5c4a00;
+    -fx-font-size: 12px;
+}
+.chat-copy {
+    -fx-base: #e9ecef;
+    -fx-text-fill: #212529;
+    -fx-font-size: 11px;
+    -fx-padding: 2 8 2 8;
+    -fx-cursor: hand;
+    -fx-background-radius: 10;
 }
 .chat-meta {
     -fx-font-size: 11px;
@@ -247,6 +272,9 @@
 .chat-meta-user {
     -fx-font-size: 11px;
     -fx-text-fill: #dbe7f5;
+}
+.chat-starters {
+    -fx-padding: 5 10 5 10;
 }
 .chat-system {
     -fx-background-radius: 15;
